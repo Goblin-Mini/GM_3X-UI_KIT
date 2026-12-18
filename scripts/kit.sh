@@ -2619,7 +2619,8 @@ def servers(t):
 
 blocks = servers(text)
 web = next((b for b in blocks if "server_name _;" in text[b[0]:b[1]]), None)
-steal = next((b for b in blocks if "server_name _;" not in text[b[0]:b[1]] and re.search(r"server_name\s+\S+;", text[b[0]:b[1]])), None)
+panel = next((b for b in blocks if "# kit:panel-domain" in text[b[0]:b[1]]), None)
+steal = next((b for b in blocks if "server_name _;" not in text[b[0]:b[1]] and "# kit:panel-domain" not in text[b[0]:b[1]] and re.search(r"server_name\s+\S+;", text[b[0]:b[1]])), None)
 def location(t, path):
     m = re.search(r"^[ \t]*location\s+" + re.escape(path) + r"\s*\{", t, re.M)
     if not m:
@@ -2642,9 +2643,10 @@ if op == "addloc":
         new_wt = new_wt.replace(base, base + "\n" + copy, 1)
     sys.stdout.write(text[:web[0]] + new_wt + text[web[1]:])
     sys.exit(0)
-if steal is None:
+target = panel or steal
+if target is None:
     sys.exit(2)
-sb = text[steal[0]:steal[1]]
+sb = text[target[0]:target[1]]
 domain = re.search(r"server_name\s+(\S+);", sb).group(1)
 cert = re.search(r"ssl_certificate\s+(\S+);", sb).group(1)
 key = re.search(r"ssl_certificate_key\s+(\S+);", sb).group(1)
@@ -2660,6 +2662,7 @@ if mode == "domain":
     if not locs:
         sys.exit(3)
     new = f"""server {{
+    # kit:panel-domain
     listen 127.0.0.1:{port} ssl http2 proxy_protocol;
     server_name {domain};
     ssl_certificate {cert};
@@ -2679,7 +2682,8 @@ if mode == "domain":
 }}"""
 else:
     new = f"""server {{
-    listen 127.0.0.1:{port} ssl http2;
+    # kit:panel-domain
+    listen 127.0.0.1:{port} ssl http2 proxy_protocol;
     server_name {domain};
     ssl_certificate {cert};
     ssl_certificate_key {key};
@@ -2691,7 +2695,7 @@ else:
         index index.html;
     }}
 }}"""
-sys.stdout.write(text[:steal[0]] + new + text[steal[1]:])
+sys.stdout.write(text[:target[0]] + new + text[target[1]:])
 PY
 }
 
@@ -2769,9 +2773,13 @@ net_panel() { # [domain|ip]
   local -a ex=()
   mapfile -t ex < <(jq -r '.extra_paths[]?' /etc/kit-sub/config.json 2>/dev/null || true)
   panel_conf_py render "$PANEL_CONF" "$want" "$SUB_PATH" "$panel_path" "${ex[@]}" >"$tmp" || { rm -f "$tmp" "$bak"; die "Не удалось собрать настройки nginx. Ничего не изменилось."; }
+  local dedicated=no
+  grep -q "# kit:panel-domain" "$PANEL_CONF" && dedicated=yes
   local -a rids=()
-  mapfile -t rids < <(sni_targets | awk -F'\t' '$2 == "self" {print $1}')
-  ((${#rids[@]})) || { rm -f "$tmp" "$bak"; die "Не нашёл REALITY со своим доменом."; }
+  if [[ $dedicated == no ]]; then
+    mapfile -t rids < <(sni_targets | awk -F'\t' '$2 == "self" {print $1}')
+    ((${#rids[@]})) || { rm -f "$tmp" "$bak"; die "Не нашёл REALITY со своим доменом."; }
+  fi
   panel_xver() { # 0|1 – у всех REALITY, чей сайт – блок домена (в том числе REALITY-2)
     local r
     for r in "${rids[@]}"; do
@@ -2779,15 +2787,15 @@ net_panel() { # [domain|ip]
     done
   }
   # Передача настоящего IP клиента сайту домена (PROXY protocol) нужна, чтобы панель видела, кто заходит.
-  local xv=0; [[ $want == domain ]] && xv=1
-  panel_revert() { cat "$bak" >"$PANEL_CONF"; panel_xver "$((1 - xv))" || true; nginx -t >/dev/null 2>&1 && systemctl reload nginx || true; }
+  local xv=0; [[ $dedicated == no && $want == domain ]] && xv=1
+  panel_revert() { cat "$bak" >"$PANEL_CONF"; [[ $dedicated == yes ]] || panel_xver "$((1 - xv))" || true; nginx -t >/dev/null 2>&1 && systemctl reload nginx || true; }
   if [[ $want == domain ]]; then
     cat "$tmp" >"$PANEL_CONF"
     nginx -t >/dev/null 2>&1 || { cat "$bak" >"$PANEL_CONF"; rm -f "$tmp" "$bak"; die "nginx не принял настройки. Ничего не изменилось."; }
-    panel_xver 1 || { cat "$bak" >"$PANEL_CONF"; rm -f "$tmp" "$bak"; die "Панель не приняла изменение. Ничего не изменилось."; }
+    [[ $dedicated == yes ]] || panel_xver 1 || { cat "$bak" >"$PANEL_CONF"; rm -f "$tmp" "$bak"; die "Панель не приняла изменение. Ничего не изменилось."; }
     systemctl reload nginx || { panel_revert; rm -f "$tmp" "$bak"; die "nginx не перезагрузился. Всё возвращено."; }
   else
-    panel_xver 0 || { rm -f "$tmp" "$bak"; die "Панель не приняла изменение. Ничего не изменилось."; }
+    [[ $dedicated == yes ]] || panel_xver 0 || { rm -f "$tmp" "$bak"; die "Панель не приняла изменение. Ничего не изменилось."; }
     cat "$tmp" >"$PANEL_CONF"
     if ! nginx -t >/dev/null 2>&1 || ! systemctl reload nginx; then panel_revert; rm -f "$tmp" "$bak"; die "nginx не принял настройки. Всё возвращено."; fi
   fi
@@ -3239,7 +3247,7 @@ cmd_uninstall() { # [--yes] [--no-backup] [--dry-run]
   local -a units=(x-ui kit-sub kit-limit.timer kit-limit.service kit-update.timer kit-update.service)
   local -a paths=(/usr/local/x-ui /etc/x-ui /var/log/x-ui /usr/local/lib/kit-sub /etc/kit-sub /etc/kit /var/www/kit
     /etc/nginx/kit-stream.conf /etc/nginx/conf.d/kit.conf /etc/cron.d/kit-xui-menu /etc/cron.d/kit-sub-cert /etc/cron.d/kit-nginx-reload
-    /root/cert/ip /root/cert/custom /root/cert/self /root/cert/domain /root/3x-ui.txt /usr/bin/x-ui
+    /root/cert/ip /root/cert/custom /root/cert/self /root/cert/domain /root/cert/panel-domain /root/3x-ui.txt /usr/bin/x-ui
     /etc/fail2ban/jail.d/3x-ipl.conf /etc/fail2ban/jail.d/3x-ipl-backend.conf /etc/fail2ban/filter.d/3x-ipl.conf /etc/fail2ban/action.d/3x-ipl.conf
     /var/log/3x-ui-install.log /var/log/kit-install-check.log /var/log/kit-domain-cert.log /var/log/kit-update.log)
   local -a ports=()

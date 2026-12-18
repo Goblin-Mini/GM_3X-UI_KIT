@@ -36,8 +36,11 @@ wait_apt_idle() {
   return 0
 }
 
-XUI_VERSION="v3.9.0"
-# SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-09-30).
+# Последняя стабильная версия 3X-UI определяется перед установкой по GitHub Releases.
+# Если GitHub недоступен, установка останавливается: молча ставить старую версию нельзя.
+XUI_VERSION=""
+XUI_PINNED_VERSION="v3.9.0"
+# SHA256 официального install.sh для закреплённой версии (резерв для точного воспроизведения).
 XUI_INSTALL_SHA256="18616fe26c8f6c92db6daa2dcd7cd53c5143ee69ecfd26d8ea6dc9b2c78607a6"
 KIT_VERSION="1.2.1"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
@@ -61,20 +64,22 @@ XUI_ENV=/etc/x-ui/install-result.env
 # Apple, iCloud, Microsoft и домены .ru сам Xray не советует – их тут нет.
 SNI_CANDIDATES=(dl.google.com www.amazon.com www.samsung.com www.yahoo.com)
 
-ALL_PROTOS=(reality reality2 hy2 xhttp ws trojan vmess ss tuic wg awg awg3 mtproto)
+ALL_PROTOS=(reality reality2 hy2 xhttp ws trojan vlessgrpc vmess ss tuic wg awg awg3 mtproto)
 # Стандартный набор; остальные протоколы (например, wg) отмечаются в «На выбор» или через --protocols.
-DEFAULT_PROTOS=(reality hy2 xhttp ws trojan vmess ss tuic awg awg3 mtproto)
-declare -A PORTS=([xhttp]=8443 [ws]=2053 [trojan]=2083 [vmess]=2087 [ss]=8388 [tuic]=8444 [wg]=51820 [awg]=51821 [awg3]=51822 [mtproto]=8445)
+DEFAULT_PROTOS=(reality hy2 xhttp ws trojan vlessgrpc vmess ss tuic awg awg3 mtproto)
+declare -A PORTS=([xhttp]=8443 [ws]=2053 [trojan]=2083 [vlessgrpc]=2090 [vmess]=2087 [ss]=8388 [tuic]=8444 [wg]=51820 [awg]=51821 [awg3]=51822 [mtproto]=8445)
 PROTOS=(); CREATED=(); OPEN=(); NB_ALL=()
 # Режим «всё TCP на 443»: nginx разводит по SNI и путям, подключения слушают только localhost.
 SINGLE=no
-declare -A INNER=([reality]=10443 [xhttp]=10444 [mtproto]=10445 [web]=10446 [selfweb]=10447 [ws]=10451 [vmess]=10452 [trojan]=10453 [sub]=10460)
+declare -A INNER=([reality]=10443 [xhttp]=10444 [mtproto]=10445 [web]=10446 [selfweb]=10447 [ws]=10451 [vmess]=10452 [trojan]=10453 [vlessgrpc]=10454 [sub]=10460)
 SNI2=""; SNI3=""
 # Свой домен (self-steal): REALITY маскируется под сайт на этом же сервере, а не под чужой.
-DOMAIN=""
-PANEL_ON=ip     # где открываются панель и подписка: ip или domain (domain – только со своим доменом)
-LINK_HOST=""   # адрес в ссылках: свой домен, если он выбран, иначе IP
+DOMAIN=""       # домен маскировки REALITY
+PANEL_DOMAIN="" # отдельный домен панели и подписки
+PANEL_ON=ip
+LINK_HOST=""
 DOMAIN_CERT_DIR=/root/cert/domain
+PANEL_CERT_DIR=/root/cert/panel-domain
 SELF_IP_CERT=no   # yes – сертификат на IP самоподписанный (Let's Encrypt отказал, пользователь согласился)
 
 if [[ -t 1 ]]; then
@@ -270,18 +275,64 @@ ask_tty() { # приглашение; ответ – в REPLY; не 0, если 
   read -r -p "$1" REPLY </dev/tty || { REPLY=""; return 1; }
 }
 
-# Где открывать панель и подписку, если выбран свой домен.
+# Отдельный домен панели и подписки выбирается здесь же, в установщике.
+# По умолчанию оставляем прежний доступ по IP; можно использовать домен REALITY
+# или указать второй, независимый домен.
 panel_on_choice() {
-  [[ $PANEL_ON == domain ]] && return 0
+  [[ $PANEL_ON == domain && -n $PANEL_DOMAIN ]] && return 0
   echo
   echo "${B}Где открывать панель и подписку?${N}"
   echo "  ${B}1${N}  По IP        https://$HOST/…   как раньше ${G}[по умолчанию]${N}"
-  echo "  ${B}2${N}  По домену    https://$DOMAIN/…  сертификат домена, ссылка не зависит от IP"
-  echo "     ${D}Менять можно потом: kit → Протоколы, порты и маскировка → Панель и подписка: по IP или по домену${N}"
+  if [[ -n $DOMAIN ]]; then
+    echo "  ${B}2${N}  По домену REALITY  https://$DOMAIN/…"
+    echo "  ${B}3${N}  Другой домен      отдельный адрес панели и подписки"
+  else
+    echo "  ${B}2${N}  Свой домен        отдельный адрес панели и подписки"
+  fi
+  echo "     ${D}Для домена нужна A-запись на IP сервера и свободный порт 80.${N}"
+  echo "     ${D}Изменить выбор позже можно через меню kit.${N}"
   ask_tty "Выбор [1]: " || return 0
   REPLY=${REPLY//[[:space:]]/}
-  [[ ${REPLY%.} == 2 ]] && PANEL_ON=domain
+  case ${REPLY%.} in
+    2)
+      if [[ -n $DOMAIN ]]; then
+        PANEL_DOMAIN=$DOMAIN
+      else
+        ask_panel_domain || return 0
+      fi
+      PANEL_ON=domain
+      ;;
+    3)
+      [[ -n $DOMAIN ]] || return 0
+      ask_panel_domain || return 0
+      PANEL_ON=domain
+      ;;
+  esac
   return 0
+}
+
+ask_panel_domain() {
+  local d=""
+  while :; do
+    ask_tty "Домен панели и подписки, например panel.example.com: " || return 1
+    d=${REPLY,,}; d=${d//[[:space:]]/}; d=${d%.}
+    [[ -n $d ]] || { warn "Домен панели не может быть пустым."; continue; }
+    if [[ ! $d =~ $re_host ]]; then
+      warn "Нужно только имя домена, без https:// и без «/». Пример: panel.example.com"
+      continue
+    fi
+    if [[ $d == "$DOMAIN" ]]; then
+      PANEL_DOMAIN=$d
+      return 0
+    fi
+    if domain_points_here "$d"; then
+      PANEL_DOMAIN=$d
+      return 0
+    fi
+    echo "   Исправьте A-запись и попробуйте снова; q – оставить доступ по IP."
+    ask_tty "Enter – проверить ещё раз, q – пропустить: " || return 1
+    [[ ${REPLY,,} == q ]] && return 1
+  done
 }
 
 # Вопрос пользователю: все протоколы (стандарт) или только нужные. Меньше протоколов – меньше памяти и портов.
@@ -292,7 +343,8 @@ choose_protocols() {
     "hy2|Hysteria2 (UDP)|быстрый на плохих каналах"
     "xhttp|XHTTP + REALITY|если обычный REALITY у вас не подключается"
     "ws|VLESS WebSocket|через CDN"
-    "trojan|Trojan|"
+    "trojan|Trojan gRPC|"
+    "vlessgrpc|VLESS gRPC|"
     "vmess|VMess|"
     "ss|Shadowsocks|"
     "tuic|TUIC (UDP)|"
@@ -369,7 +421,7 @@ choose_masking() {
     [[ -n $d ]] || d=$prev
     [[ -n $d ]] || return 0
     if [[ ! $d =~ $re_host ]]; then warn "Это не похоже на домен (нужно только имя, без https://). Пример: vpn.example.com"; prev=""; continue; fi
-    if domain_points_here "$d"; then DOMAIN=$d; panel_on_choice; return 0; fi
+    if domain_points_here "$d"; then DOMAIN=$d; return 0; fi
     prev=$d
     ask_tty "Enter – проверить ещё раз (DNS обновляется не сразу), s – стандартный сайт, q – выйти: " || return 0
     REPLY=${REPLY//[[:space:]]/}
@@ -548,7 +600,7 @@ main() {
   local PORT=443 SNI="" PANEL_SSL=auto HOST="" UFW=yes NAME="admin" yes=no protos=all protos_given=no ucert="" ukey="" multi=no restore=""
   while [[ $# -gt 0 ]]; do
     case $1 in
-      --port | --sni | --panel-ssl | --host | --user | --protocols | --domain | --cert | --key | --restore | --panel-on)
+      --port | --sni | --panel-ssl | --host | --user | --protocols | --domain | --panel-domain | --cert | --key | --restore | --panel-on)
         [[ -n ${2-} ]] || die "У параметра $1 нет значения (см. --help)" ;;
     esac
     case $1 in
@@ -559,6 +611,7 @@ main() {
       --user) NAME=$2; shift 2 ;;
       --protocols) protos=$2; protos_given=yes; shift 2 ;;
       --domain) DOMAIN=$2; shift 2 ;;
+      --panel-domain) PANEL_DOMAIN=$2; shift 2 ;;
       --cert) ucert=$2; shift 2 ;;
       --multi-port) multi=yes; shift ;;
       --key) ukey=$2; shift 2 ;;
@@ -579,7 +632,7 @@ main() {
   fi
   # Регистр и точка в конце не важны: vpn.Example.com. – это тот же vpn.example.com.
   local k
-  for k in SNI DOMAIN HOST; do
+  for k in SNI DOMAIN PANEL_DOMAIN HOST; do
     [[ -z ${!k} ]] || { local v=${!k,,}; v=${v%.}; printf -v "$k" '%s' "$v"; }
   done
   PANEL_SSL=${PANEL_SSL,,}; protos=${protos,,}; protos=${protos// /}
@@ -589,11 +642,12 @@ main() {
     [[ $k =~ ^[A-Za-z0-9.-]*$ ]] || die "Имя «$k» с не латинскими буквами не подойдёт: запишите его в виде punycode (xn--…), например через idn или в личном кабинете регистратора."
   done
   [[ -z $SNI || $SNI =~ $re_host ]] || die "--sni: нужно имя сайта, например dl.google.com"
-  [[ -z $DOMAIN || $DOMAIN =~ $re_host ]] || die "--domain: нужно имя вашего домена, например vpn.example.com"
+  [[ -z $DOMAIN || $DOMAIN =~ $re_host ]] || die "--domain: нужно имя домена маскировки, например vpn.example.com"
+  [[ -z $PANEL_DOMAIN || $PANEL_DOMAIN =~ $re_host ]] || die "--panel-domain: нужно имя домена панели, например panel.example.com"
   [[ -z $DOMAIN || -z $SNI ]] || die "--sni и --domain вместе не нужны: выберите либо чужой сайт (--sni), либо свой домен (--domain)."
   [[ -z $DOMAIN || $multi == no ]] || die "Свой домен работает только в режиме «всё на 443» – уберите --multi-port."
   [[ $PANEL_ON == ip || $PANEL_ON == domain ]] || die "--panel-on: ip или domain"
-  [[ $PANEL_ON == ip || -n $DOMAIN || $yes == no ]] || die "--panel-on domain работает только со своим доменом (--domain vpn.example.com)."
+  [[ $PANEL_ON == ip || -n $DOMAIN || -n $PANEL_DOMAIN || $yes == no ]] || die "--panel-on domain требует --domain или --panel-domain."
   [[ -z $HOST || $HOST =~ $re_host || $HOST =~ ^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$ ]] || die "--host: нужен IP (например 1.2.3.4) или домен"
   [[ $NAME =~ ^[A-Za-z0-9_.-]{1,32}$ && $NAME =~ [^.] ]] || die "Имя: латиница, цифры, _ . - (до 32 символов, не только точки)."
   [[ $PANEL_SSL =~ ^(auto|ip|none)$ ]] || die "--panel-ssl: auto, ip или none"
@@ -728,8 +782,19 @@ main() {
   elif ! sni_ok "$SNI"; then
     die "$SNI не отвечает по TLS 1.3 + HTTP/2 – REALITY с ним работать не будет. Выберите другой сайт."
   fi
-  LINK_HOST=${DOMAIN:-$HOST}
-  [[ $PANEL_ON == ip || -n $DOMAIN ]] || { PANEL_ON=ip; later "--panel-on domain нужен со своим доменом: панель и подписка открываются по IP."; }
+  # После выбора маскировки отдельно спрашиваем адрес панели и подписки.
+  # Это работает и когда REALITY использует автоматически подобранный или чужой SNI.
+  if [[ -z $PANEL_DOMAIN && $PANEL_ON != domain && $yes == no && $PANEL_SSL == ip && $multi == no && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
+    panel_on_choice
+  fi
+  if [[ -n $PANEL_DOMAIN ]]; then
+    domain_points_here "$PANEL_DOMAIN" || die "Исправьте A-запись домена панели и запустите скрипт снова."
+    PANEL_ON=domain
+  elif [[ -n $DOMAIN && $PANEL_ON == domain ]]; then
+    PANEL_DOMAIN=$DOMAIN
+  fi
+  LINK_HOST=${PANEL_DOMAIN:-${DOMAIN:-$HOST}}
+  [[ $PANEL_ON == ip || -n $PANEL_DOMAIN ]] || { PANEL_ON=ip; later "--panel-on domain требует --panel-domain."; }
   # Режим «всё на 443»: XHTTP и MTProto различаются по имени сайта, берём и им соседей по подсети.
   if [[ $TRUSTED == yes && $multi == no && ( -z $SNI2 || -z $SNI3 ) ]]; then
     local -a nb2=()
@@ -766,8 +831,7 @@ main() {
   spin_stop
   ok "curl, jq, openssl, qrencode, ufw и другое"
 
-  # --- официальный установщик 3X-UI с закреплённой версией ---
-  step "Панель 3X-UI $XUI_VERSION"
+  # --- официальный установщик последней стабильной версии 3X-UI ---
   local panel_port panel_path panel_user panel_pass
   panel_port=$(free_port)
   panel_path=$(rand_str 18)
@@ -776,10 +840,13 @@ main() {
   local rerun=no
   if [[ -f $XUI_ENV ]]; then
     rerun=yes
+    XUI_VERSION="уже установленная"
     say "3X-UI уже стоит после прошлого запуска – продолжаю с создания подключений"
   else
-    install_xui "$panel_port" "$panel_path" "$panel_user" "$panel_pass"
+    XUI_VERSION=$(resolve_latest_xui_version) || die "Не удалось определить последнюю стабильную версию 3X-UI через GitHub. Проверьте доступ и повторите запуск."
   fi
+  step "Панель 3X-UI $XUI_VERSION"
+  [[ $rerun == yes ]] || install_xui "$panel_port" "$panel_path" "$panel_user" "$panel_pass"
   [[ -f $XUI_ENV ]] || die "Установщик не сохранил данные входа. Лог: /var/log/3x-ui-install.log"
 
   # Данные для входа – из файла, который пишет сам установщик.
@@ -858,8 +925,17 @@ main() {
   fi
   if [[ -n $DOMAIN ]]; then
     [[ $SINGLE == yes ]] || die "Свой домен работает только в режиме «всё на 443», а эта установка уже работает с отдельными портами."
-    issue_domain_cert || die "Без сертификата для $DOMAIN продолжать нельзя. Исправьте причину и запустите скрипт снова."
+    issue_domain_cert || die "Без сертификата для домена маскировки $DOMAIN продолжать нельзя."
     OPEN+=("80/tcp")
+  fi
+  if [[ -n $PANEL_DOMAIN && $PANEL_DOMAIN != "$DOMAIN" ]]; then
+    saved_domain=$DOMAIN; saved_cert_dir=$DOMAIN_CERT_DIR
+    DOMAIN=$PANEL_DOMAIN; DOMAIN_CERT_DIR=$PANEL_CERT_DIR
+    issue_domain_cert || die "Без сертификата для домена панели $PANEL_DOMAIN продолжать нельзя."
+    DOMAIN=$saved_domain; DOMAIN_CERT_DIR=$saved_cert_dir
+    OPEN+=("80/tcp")
+  elif [[ -n $PANEL_DOMAIN ]]; then
+    PANEL_CERT_DIR=$DOMAIN_CERT_DIR
   fi
   # Одна заглушка на сервер: её показывают nginx на 443 и Hysteria2 (masquerade), её же берёт kit net masq.
   install -d -m 755 /var/www/kit
@@ -999,16 +1075,48 @@ main() {
   fi
 }
 
-# Официальный установщик 3X-UI закреплённой версии, сверенный по SHA256.
+# Определяем последний стабильный релиз 3X-UI. Сначала используем redirect
+# /releases/latest (не зависит от лимита GitHub API), затем – API как запасной путь.
+resolve_latest_xui_version() {
+  local url tag
+  url=$(curl -fsSLI --retry 3 --connect-timeout 10 --max-time 30 -o /dev/null \
+    -w '%{url_effective}' "https://github.com/$XUI_REPO/releases/latest" 2>/dev/null || true)
+  tag=${url##*/tag/}
+  if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf '%s\n' "$tag"
+    return 0
+  fi
+  tag=$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/$XUI_REPO/releases/latest" 2>/dev/null \
+    | sed -nE 's/^[[:space:]]*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' | head -n1 || true)
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  printf '%s\n' "$tag"
+}
+
+# Официальный установщик 3X-UI. Для известной закреплённой версии проверяем
+# SHA256 самого install.sh; новые релизы проверяют SHA256 своего архива внутри
+# официального установщика (sidecar .sha256 от GitHub Releases).
 install_xui() { # порт путь логин пароль
-  local tmp
+  local tmp latest
   [[ ${PANEL_SSL:-} == ip ]] && ufw_open_80
+  if [[ -z $XUI_VERSION ]]; then
+    XUI_VERSION=$(resolve_latest_xui_version) || die "Не удалось определить последнюю стабильную версию 3X-UI через GitHub. Проверьте доступ к GitHub и повторите запуск."
+  fi
+  say "GitHub: последняя стабильная версия 3X-UI – $XUI_VERSION"
   tmp=$(mktemp)
-  say "Ставлю 3X-UI $XUI_VERSION официальным установщиком (пара минут)"
-  curl -fsSL --retry 3 -o "$tmp" "https://raw.githubusercontent.com/$XUI_REPO/$XUI_VERSION/install.sh"
-  [[ $(sha256sum "$tmp" | awk '{print $1}') == "$XUI_INSTALL_SHA256" ]] \
-    || die "Установщик 3X-UI $XUI_VERSION не совпал с проверенным (SHA256) – не запускаю. Сообщите нам: github.com/itsnotkubrick/3X-UI_KIT/issues"
-  spin_start "Устанавливаю панель 3X-UI"
+  say "Скачиваю официальный установщик 3X-UI $XUI_VERSION"
+  curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 -o "$tmp" \
+    "https://raw.githubusercontent.com/$XUI_REPO/$XUI_VERSION/install.sh" \
+    || die "Не удалось скачать официальный установщик 3X-UI $XUI_VERSION."
+  if [[ "$XUI_VERSION" == "$XUI_PINNED_VERSION" ]]; then
+    [[ $(sha256sum "$tmp" | awk '{print $1}') == "$XUI_INSTALL_SHA256" ]] \
+      || die "Установщик 3X-UI $XUI_VERSION не совпал с проверенным SHA256 – не запускаю."
+  else
+    grep -q 'verify_release_checksum' "$tmp" \
+      || die "В установщике 3X-UI $XUI_VERSION нет встроенной проверки SHA256 релизного архива – отказываюсь от установки."
+    say "Версия новее закреплённой $XUI_PINNED_VERSION; официальный установщик проверит SHA256 архива релиза."
+  fi
+  spin_start "Устанавливаю панель 3X-UI $XUI_VERSION"
   if ! XUI_NONINTERACTIVE=1 XUI_SSL_MODE="${PANEL_SSL/custom/none}" XUI_SERVER_IP="$HOST" \
       XUI_PANEL_PORT="$1" XUI_WEB_BASE_PATH="$2" \
       XUI_USERNAME="$3" XUI_PASSWORD="$4" \
@@ -1185,7 +1293,22 @@ add_inbound() {
   local remark=$1 port=$2 net=$3 protocol=$4 settings=$5 stream=$6 body listen=""
   [[ $net == inner ]] && listen=127.0.0.1
   if jq -e --arg r "$remark" 'any(.[]; .remark == $r)' <<<"$EXISTING" >/dev/null; then
-    CREATED+=("$remark"); open_port "$port" "$net"; return
+    # Повторная установка не должна открывать исходный порт из шаблона:
+    # пользователь мог сменить порт через kit или в панели. Берём фактические
+    # port/protocol/listen уже существующего inbound.
+    local existing_row existing_port existing_proto existing_listen existing_net
+    existing_row=$(jq -c --arg r "$remark" '[.[] | select(.remark == $r)][0]' <<<"$EXISTING")
+    existing_port=$(jq -r '.port' <<<"$existing_row")
+    existing_proto=$(jq -r '.protocol' <<<"$existing_row")
+    existing_listen=$(jq -r '.listen // ""' <<<"$existing_row")
+    case $existing_proto in
+      hysteria|tuic|wireguard|amneziawg) existing_net=udp ;;
+      shadowsocks) existing_net=both ;;
+      *) existing_net=tcp ;;
+    esac
+    CREATED+=("$remark")
+    [[ $existing_listen == 127.0.0.1 ]] || open_port "$existing_port" "$existing_net"
+    return
   fi
   # Клиентов в подключение не кладём: пользователь добавляется потом сразу во все подключения.
   settings=$(jq -c 'if has("clients") then .clients = [] else . end' <<<"$settings")
@@ -1300,6 +1423,21 @@ proto_trojan() {
     add_inbound "Trojan-gRPC" "${INNER[trojan]}" inner trojan "$settings" "$stream"
   else
     add_inbound "Trojan-gRPC" "${PORTS[trojan]}" tcp trojan "$settings" "$stream"
+  fi
+}
+
+# VLESS over gRPC + TLS. В режиме «всё на 443» TLS завершается на nginx,
+# который передаёт HTTP/2/gRPC во внутренний inbound по serviceName.
+proto_vlessgrpc() {
+  local settings stream
+  settings=$(jq -nc --arg id "$(uuid)" --argjson c "$(client_base vlessgrpc)" '{clients: [$c + {id: $id, flow: ""}], decryption: "none"}')
+  stream=$(jq -nc --argjson t "$(tls_json '["h2"]')" --arg sn "$(rand_str 12 | tr 'A-Z' 'a-z')" '{
+    network: "grpc", security: "tls", grpcSettings: {serviceName: $sn}, tlsSettings: $t}')
+  if [[ $SINGLE == yes ]]; then
+    stream=$(jq -c --argjson e "$(ext_proxy tls '["h2"]')" '{network, grpcSettings, security: "none", externalProxy: $e}' <<<"$stream")
+    add_inbound "VLESS-gRPC" "${INNER[vlessgrpc]}" inner vless "$settings" "$stream"
+  else
+    add_inbound "VLESS-gRPC" "${PORTS[vlessgrpc]}" tcp vless "$settings" "$stream"
   fi
 }
 
@@ -1477,6 +1615,8 @@ install_kit_cli() {
   {
     printf 'HOST=%q\n' "$HOST"
     printf 'LINK_HOST=%q\n' "${LINK_HOST:-$HOST}"
+    printf 'PANEL_DOMAIN=%q\n' "$PANEL_DOMAIN"
+    printf 'PANEL_CERT_DIR=%q\n' "$PANEL_CERT_DIR"
     printf 'PANEL_ON=%q\n' "ip"
     printf 'SUB_BASE=%q\n' "${SUB_URL%$SUBID}"
     printf 'SUB_PATH=%q\n' "$SUB_PATH"
@@ -1641,6 +1781,10 @@ setup_nginx() {
     [[ $steal_domain =~ ^[A-Za-z0-9.-]+$ ]] || die "В подключении REALITY странное имя домена – не трогаю nginx."
     [[ -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] || die "Нет сертификата для $steal_domain ($DOMAIN_CERT_DIR) – не трогаю nginx."
   fi
+  if [[ -n $PANEL_DOMAIN ]]; then
+    [[ $PANEL_DOMAIN =~ ^[A-Za-z0-9.-]+$ ]] || die "Некорректный домен панели – не трогаю nginx."
+    [[ -s $PANEL_CERT_DIR/fullchain.pem && -s $PANEL_CERT_DIR/privkey.pem ]] || die "Нет отдельного сертификата для панели $PANEL_DOMAIN ($PANEL_CERT_DIR) – не трогаю nginx."
+  fi
   # Всё из базы панели попадает в конфиг nginx, поэтому чужая база (например, из копии)
   # не должна протащить туда лишние директивы: имена и пути проверяем строго.
   local n
@@ -1739,6 +1883,47 @@ $locs
     }
 }
 NGX
+  if [[ -n $PANEL_DOMAIN ]]; then
+    local panel_path=/${XUI_WEB_BASE_PATH#/}
+    panel_path=${panel_path%/}/
+    cat >>/etc/nginx/conf.d/kit.conf <<NGX
+
+# Отдельный HTTPS virtual host панели и подписки.
+server {
+    # kit:panel-domain
+    listen 127.0.0.1:${INNER[web]} ssl${h2:+ $h2} proxy_protocol;
+    server_name $PANEL_DOMAIN;${h2on}
+    ssl_certificate $PANEL_CERT_DIR/fullchain.pem;
+    ssl_certificate_key $PANEL_CERT_DIR/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+    server_tokens off;
+    absolute_redirect off;
+    access_log off;
+$locs
+    location $SUB_PATH {
+        proxy_pass http://127.0.0.1:${INNER[sub]};
+        proxy_set_header Host \$host;
+    }
+    location $panel_path {
+        proxy_pass https://127.0.0.1:$XUI_PANEL_PORT;
+        proxy_ssl_verify off;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$proxy_protocol_addr;
+        proxy_set_header X-Forwarded-For \$proxy_protocol_addr;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+    location / {
+        root /var/www/kit;
+        index index.html;
+    }
+}
+NGX
+  fi
   if [[ -n $steal_domain ]]; then
     cat >>/etc/nginx/conf.d/kit.conf <<NGX
 
@@ -1943,7 +2128,9 @@ safe_env() { # файл имя...
       XUI_ACCESS_URL) re='^(https?://[A-Za-z0-9._:-]{1,253}/[A-Za-z0-9_/-]{0,130})?$' ;;
       XUI_API_TOKEN) re='^[A-Za-z0-9._+/=-]{0,200}$' ;;
       XUI_DB_TYPE) re='^(sqlite|postgres)?$' ;;
-      PANEL_ON) re='^(ip|domain)?$' ;;
+      PANEL_ON) re='^(ip|domain)$' ;;
+      PANEL_DOMAIN) re='^[A-Za-z0-9.-]{0,253}$' ;;
+      PANEL_CERT_DIR) re='^/root/cert/[A-Za-z0-9._-]{1,64}$' ;;
       SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
       SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
       SINGLE) re='^(yes|no)?$' ;;
@@ -2145,7 +2332,7 @@ PY
   [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
     || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
   if [[ -f $tmp/etc/kit/kit.env ]]; then
-    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_DOMAIN PANEL_CERT_DIR PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
   fi
   python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
     "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
@@ -2347,7 +2534,7 @@ usage() {
   --user admin        имя первого клиента
   --host 1.2.3.4      адрес в ссылке, если IP определился неверно
   --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
-  --panel-on ip|domain панель и подписка по IP (по умолчанию) или по своему домену (нужен --domain)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
   --no-ufw            не трогать файрвол
   -y                  не задавать вопросов
 EOF
