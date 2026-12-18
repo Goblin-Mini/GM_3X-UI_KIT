@@ -831,8 +831,7 @@ main() {
   spin_stop
   ok "curl, jq, openssl, qrencode, ufw и другое"
 
-  # --- официальный установщик 3X-UI с закреплённой версией ---
-  step "Панель 3X-UI $XUI_VERSION"
+  # --- официальный установщик последней стабильной версии 3X-UI ---
   local panel_port panel_path panel_user panel_pass
   panel_port=$(free_port)
   panel_path=$(rand_str 18)
@@ -841,10 +840,13 @@ main() {
   local rerun=no
   if [[ -f $XUI_ENV ]]; then
     rerun=yes
+    XUI_VERSION="уже установленная"
     say "3X-UI уже стоит после прошлого запуска – продолжаю с создания подключений"
   else
-    install_xui "$panel_port" "$panel_path" "$panel_user" "$panel_pass"
+    XUI_VERSION=$(resolve_latest_xui_version) || die "Не удалось определить последнюю стабильную версию 3X-UI через GitHub. Проверьте доступ и повторите запуск."
   fi
+  step "Панель 3X-UI $XUI_VERSION"
+  [[ $rerun == yes ]] || install_xui "$panel_port" "$panel_path" "$panel_user" "$panel_pass"
   [[ -f $XUI_ENV ]] || die "Установщик не сохранил данные входа. Лог: /var/log/3x-ui-install.log"
 
   # Данные для входа – из файла, который пишет сам установщик.
@@ -1097,8 +1099,9 @@ resolve_latest_xui_version() {
 install_xui() { # порт путь логин пароль
   local tmp latest
   [[ ${PANEL_SSL:-} == ip ]] && ufw_open_80
-  latest=$(resolve_latest_xui_version) || die "Не удалось определить последнюю стабильную версию 3X-UI через GitHub. Проверьте доступ к GitHub и повторите запуск."
-  XUI_VERSION=$latest
+  if [[ -z $XUI_VERSION ]]; then
+    XUI_VERSION=$(resolve_latest_xui_version) || die "Не удалось определить последнюю стабильную версию 3X-UI через GitHub. Проверьте доступ к GitHub и повторите запуск."
+  fi
   say "GitHub: последняя стабильная версия 3X-UI – $XUI_VERSION"
   tmp=$(mktemp)
   say "Скачиваю официальный установщик 3X-UI $XUI_VERSION"
