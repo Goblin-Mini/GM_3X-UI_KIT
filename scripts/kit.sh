@@ -2661,8 +2661,8 @@ if mode == "domain":
     locs = "\n".join(x for x in [location(wb, sub_path), location(wb, panel_path)] + [location(wb, e) for e in extras] if x)
     if not locs:
         sys.exit(3)
-    new = f"""# kit:panel-domain
-server {{
+    new = f"""server {{
+    # kit:panel-domain
     listen 127.0.0.1:{port} ssl http2 proxy_protocol;
     server_name {domain};
     ssl_certificate {cert};
