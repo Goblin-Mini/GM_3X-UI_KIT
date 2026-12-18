@@ -834,6 +834,11 @@ KITWRAPPER
     [[ -z $SNI3 && -n $SNI2 ]] && { SNI3=$s; break; }
   done
   SNI2=${SNI2:-$SNI}; SNI3=${SNI3:-www.cloudflare.com}
+  if [[ -n $PANEL_DOMAIN ]]; then
+    for s in "$SNI" "$SNI2" "$SNI3"; do
+      [[ $PANEL_DOMAIN != "$s" ]] || die "Поддомен панели $PANEL_DOMAIN совпадает с SNI протокола. Укажите другой поддомен панели."
+    done
+  fi
 
   step "Пакеты"
   export DEBIAN_FRONTEND=noninteractive
@@ -1902,7 +1907,7 @@ install_landing_page() {
 
 setup_nginx() {
   local web_cert=$CERT web_key=$KEY
-  if [[ -n $DOMAIN ]]; then
+  if [[ -n $PANEL_DOMAIN && $PANEL_ON == domain ]]; then
     [[ -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] \
       || die "Нет сертификата домена $DOMAIN для Nginx ($DOMAIN_CERT_DIR)."
     web_cert=$DOMAIN_CERT_DIR/fullchain.pem
