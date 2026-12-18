@@ -1079,7 +1079,7 @@ resolve_latest_xui_version() {
   local url tag
   url=$(curl -fsSLI --retry 3 --connect-timeout 10 --max-time 30 -o /dev/null \
     -w '%{url_effective}' "https://github.com/$XUI_REPO/releases/latest" 2>/dev/null || true)
-  tag=\${url##*/tag/}
+  tag=${url##*/tag/}
   if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     printf '%s\n' "$tag"
     return 0
@@ -1096,7 +1096,7 @@ resolve_latest_xui_version() {
 # официального установщика (sidecar .sha256 от GitHub Releases).
 install_xui() { # порт путь логин пароль
   local tmp latest
-  [[ \${PANEL_SSL:-} == ip ]] && ufw_open_80
+  [[ ${PANEL_SSL:-} == ip ]] && ufw_open_80
   latest=$(resolve_latest_xui_version) || die "Не удалось определить последнюю стабильную версию 3X-UI через GitHub. Проверьте доступ к GitHub и повторите запуск."
   XUI_VERSION=$latest
   say "GitHub: последняя стабильная версия 3X-UI – $XUI_VERSION"
@@ -1114,7 +1114,7 @@ install_xui() { # порт путь логин пароль
     say "Версия новее закреплённой $XUI_PINNED_VERSION; официальный установщик проверит SHA256 архива релиза."
   fi
   spin_start "Устанавливаю панель 3X-UI $XUI_VERSION"
-  if ! XUI_NONINTERACTIVE=1 XUI_SSL_MODE="\${PANEL_SSL/custom/none}" XUI_SERVER_IP="$HOST" \
+  if ! XUI_NONINTERACTIVE=1 XUI_SSL_MODE="${PANEL_SSL/custom/none}" XUI_SERVER_IP="$HOST" \
       XUI_PANEL_PORT="$1" XUI_WEB_BASE_PATH="$2" \
       XUI_USERNAME="$3" XUI_PASSWORD="$4" \
       bash "$tmp" "$XUI_VERSION" </dev/null >/var/log/3x-ui-install.log 2>&1; then
