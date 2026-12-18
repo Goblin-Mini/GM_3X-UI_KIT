@@ -2040,7 +2040,4944 @@ safe_env() { # файл имя...
       XUI_ACCESS_URL) re='^(https?://[A-Za-z0-9._:-]{1,253}/[A-Za-z0-9_/-]{0,130})?$' ;;
       XUI_API_TOKEN) re='^[A-Za-z0-9._+/=-]{0,200}$' ;;
       XUI_DB_TYPE) re='^(sqlite|postgres)?$' ;;
-      PANEL_ON) re='^(ip|domain)?
+      PANEL_ON) re='^(ip|domain)? re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_DOMAIN PANEL_CERT_DIR PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      PANEL_DOMAIN) re='^[A-Za-z0-9.-]{0,253}
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      PANEL_CERT_DIR) re='^/root/cert/[A-Za-z0-9._-]{1,64}
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      PANEL_DOMAIN) re='^[A-Za-z0-9.-]{0,253} re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_DOMAIN PANEL_CERT_DIR PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      PANEL_DOMAIN) re='^[A-Za-z0-9.-]{0,253}
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      PANEL_CERT_DIR) re='^/root/cert/[A-Za-z0-9._-]{1,64}
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      PANEL_CERT_DIR) re='^/root/cert/[A-Za-z0-9._-]{1,64} re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_DOMAIN PANEL_CERT_DIR PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      PANEL_DOMAIN) re='^[A-Za-z0-9.-]{0,253}
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      PANEL_CERT_DIR) re='^/root/cert/[A-Za-z0-9._-]{1,64}
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
+      SINGLE) re='^(yes|no)?$' ;;
+      MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
+      *) die "Это не резервная копия 3X-UI KIT или она повреждена (имя $n в ${f##*/}). Ничего не менял." ;;
+    esac
+    [[ $(env_get "$f" "$n") =~ $re ]] \
+      || die "Это не резервная копия 3X-UI KIT или она повреждена (значение $n в ${f##*/}). Ничего не менял."
+  done < <(LC_ALL=C grep -aoE '^[A-Z][A-Z0-9_]*' "$f")
+  return 0
+}
+
+# Одно значение из файла, проверенного safe_env: читаем в подоболочке, основной shell не трогаем.
+env_get() { # файл имя
+  ( . "$1"; printf '%s' "${!2:-}" )
+}
+
+# Меняет старый IP на новый в базе панели и файлах kit (только целиком, 1.2.3.4 не заденет 11.2.3.45).
+replace_host() { # старый новый файлы...
+  python3 - "$@" <<'PY'
+import re, sqlite3, sys
+old, new, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+rx = re.compile(r"(?<![0-9.])" + re.escape(old) + r"(?![0-9])")
+sub = lambda v: rx.sub(new, v) if isinstance(v, str) else v
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+db.create_function("kit_sub", 1, sub)
+# hosts – адреса для ссылок подписки (панель 3.9+): если их не заменить, часть ссылок после переезда ведёт на старый IP.
+for table, cols in (("inbounds", ("settings", "stream_settings")), ("settings", ("value",)),
+                    ("hosts", ("address", "sni", "host_header", "remark", "server_description"))):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+        continue
+    have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+    for c in cols:
+        if c in have:
+            db.execute("UPDATE %s SET %s = kit_sub(%s)" % (table, c, c))
+db.commit(); db.close()
+for f in files:
+    s = open(f).read()
+    open(f, "w").write(rx.sub(new, s))
+PY
+}
+
+# Файлы сертификатов, на которые ссылаются подключения в базе: без них Xray не стартует.
+db_cert_files() {
+  python3 - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True)
+out = set()
+for s, st in db.execute("SELECT settings, stream_settings FROM inbounds"):
+    for raw, key in ((st, "stream"), (s, "settings")):
+        try:
+            j = json.loads(raw)
+            if key == "stream":
+                out.update(c.get("certificateFile") for c in j["tlsSettings"]["certificates"])
+            else:
+                out.add(j["server"]["certificate"])  # TUIC
+        except Exception:
+            pass
+for f in sorted(x for x in out if isinstance(x, str) and x and "\n" not in x):
+    print(f)
+PY
+}
+
+pin_cert_in_db() { # сертификат отпечаток: закрепить отпечаток в подключениях с этим сертификатом (уходит в ссылки)
+  python3 - "$1" "$2" <<'PY'
+import json, sqlite3, sys
+cert, pin = sys.argv[1], sys.argv[2]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+for iid, raw in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(raw)
+        t = st["tlsSettings"]
+        if not any(c.get("certificateFile") == cert for c in t["certificates"]):
+            continue
+    except Exception:
+        continue
+    t["settings"] = dict(t.get("settings") or {}, pinnedPeerCertSha256=[pin])
+    db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, indent=2, ensure_ascii=False), iid))
+db.commit(); db.close()
+PY
+}
+
+# Let's Encrypt на новый IP мог не выдаться (лимит выпусков, закрытый порт 80), а подключения из копии ссылаются
+# на его файлы. Тогда на тот же путь кладём самоподписанный сертификат и закрепляем его отпечаток в подключениях,
+# как при обычной установке без Let's Encrypt. Путь из базы – только наш (/root/cert/ip или /root/cert/self).
+restore_self_cert() { # путь-к-fullchain.pem
+  local cert=$1 dir san="IP:$HOST" pin
+  if [[ ! $cert =~ ^/root/cert/(ip|self)/fullchain\.pem$ ]]; then
+    printf '%s\n' "${R}!${N}  Подключения ссылаются на сертификат $cert, а его нет: Xray не запустится. Положите файл на место и перезапустите: systemctl restart x-ui" >&2
+    later "Нет сертификата $cert, на который ссылаются подключения: Xray не запустится, пока файл не вернётся на место."
+    return 0
+  fi
+  dir=${cert%/*}
+  [[ $HOST =~ ^[0-9.]+$ ]] || san="DNS:$HOST"
+  if [[ $dir == /root/cert/ip ]]; then
+    printf '%s\n' "${R}!${N}  Let's Encrypt не выдал сертификат на IP $HOST (лимит: 5 сертификатов в неделю на один IP, закрытый порт 80 или сбой; лог: /var/log/3x-ui-install.log)." >&2
+    echo "   Ставлю самоподписанный: ссылки на подключения работают (отпечаток в них), браузер покажет предупреждение, а подписка в приложениях может не открыться." >&2
+    later "Сертификат на IP самоподписанный (Let's Encrypt не выдал): пользуйтесь ссылками на отдельные подключения (kit → Пользователи → Показать ссылки), подписка в приложениях может не открыться."
+    SELF_IP_CERT=yes
+  fi
+  install -d -m 700 "$dir"
+  (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout "$dir/privkey.pem" \
+    -out "$cert" -subj "/CN=$HOST" -addext "subjectAltName=$san" -days 3650 2>/dev/null)
+  chmod 644 "$cert"
+  chmod 600 "$dir/privkey.pem"
+  pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+  # Панель берёт тот же путь из настроек копии. «x-ui cert» не зовём: он включает TLS и у встроенной подписки,
+  # а kit-sub ходит к ней по http.
+  pin_cert_in_db "$cert" "$pin"
+}
+
+xray_alive() { # ждём ядро Xray (дочерний процесс x-ui) до 20 секунд
+  local i pid
+  for i in $(seq 1 10); do
+    pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+restore_main() { # файл
+  local file=$1 tmp old_ip=""
+  [[ -f $file ]] || die "Нет файла $file. Сначала скопируйте копию на этот сервер: scp kit-backup-….tar.gz root@IP:"
+  [[ -d /usr/local/x-ui ]] && die "Восстанавливать можно только на чистый сервер, а здесь уже стоит 3X-UI."
+  port_busy 443 tcp && die "Порт 443/tcp занят. Восстанавливать нужно на чистый VPS."
+
+  say "Ставлю пакеты: curl, jq, openssl, qrencode, ufw, python3"
+  export DEBIAN_FRONTEND=noninteractive
+  wait_apt_idle
+  apt_refresh
+  apt-get install -y -qq curl jq openssl qrencode ca-certificates iproute2 ufw socat cron python3 python3-yaml >/dev/null
+
+  # Сначала проверяем архив целиком: только наши пути, только файлы и папки, без ссылок
+  # и «../». Чужой архив не должен ничего записать мимо.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
+  trap "rm -rf -- '$tmp'" EXIT
+  python3 - "$file" "$tmp" <<'PY' || die "Это не резервная копия 3X-UI KIT или она повреждена. Ничего не менял."
+import os, sys, tarfile, unicodedata
+allowed = ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "etc/kit/kit.env", "etc/kit-sub/config.json", "etc/kit-sub/rules.yaml",
+           "etc/nginx/kit-stream.conf", "etc/nginx/conf.d/kit.conf", "var/www/kit", "root/cert/self",
+           "root/cert/custom", "root/3x-ui.txt", "kit-backup.env")
+parents = {"etc", "etc/x-ui", "etc/kit", "etc/kit-sub", "etc/nginx", "etc/nginx/conf.d", "var", "var/www", "root", "root/cert"}
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    ms = []
+    for m in t.getmembers():
+        n = os.path.normpath(m.name)
+        if n == ".":
+            continue
+        if n.startswith("/") or ".." in n.split("/"):
+            sys.exit("путь " + m.name)
+        if not (m.isfile() or m.isdir()):
+            sys.exit("не файл " + m.name)
+        if not (n in parents and m.isdir()) and not any(n == a or n.startswith(a + "/") for a in allowed):
+            sys.exit("лишний " + m.name)
+        m.name = n
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mode = 0o700 if m.isdir() else 0o600
+        ms.append(m)
+    names = {m.name for m in ms}
+    for need in ("etc/x-ui/x-ui.db", "etc/x-ui/install-result.env", "kit-backup.env"):
+        if need not in names:
+            sys.exit("нет " + need)
+    # Файлы настроек потом подключаются от root: в них только печатные ASCII и перевод строки. Нулевой байт,
+    # \r или не-ASCII ломают построчную проверку (GNU grep считает такой файл двоичным). Данные для входа
+    # (3x-ui.txt) показываются в терминале: только UTF-8 без управляющих и невидимых символов (Cc, Cf: U+202E, U+200B, U+FEFF), кроме \n и \t.
+    for m in ms:
+        if not m.isfile():
+            continue
+        if m.name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env"):
+            data = t.extractfile(m).read(65537)
+            if len(data) > 65536 or data.translate(None, bytes(range(0x20, 0x7f)) + b"\n"):
+                sys.exit("байты " + m.name)
+        elif m.name == "root/3x-ui.txt":
+            data = t.extractfile(m).read(1048577)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                sys.exit("байты " + m.name)
+            if len(data) > 1048576 or any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text):
+                sys.exit("байты " + m.name)
+    # Каталог сертификата есть – в нём оба файла, иначе установка споткнётся на полпути.
+    files = {m.name for m in ms if m.isfile() and m.size > 0}
+    for c in ("root/cert/self", "root/cert/custom"):
+        if any(n == c or n.startswith(c + "/") for n in names):
+            for f in ("fullchain.pem", "privkey.pem"):
+                if c + "/" + f not in files:
+                    sys.exit("нет " + c + "/" + f)
+    if hasattr(tarfile, "data_filter"):
+        t.extractall(sys.argv[2], members=ms, filter="data")
+    else:
+        t.extractall(sys.argv[2], members=ms)
+PY
+  local f
+  safe_env "$tmp/kit-backup.env" BACKUP_KIT_VERSION BACKUP_HOST BACKUP_SSL BACKUP_DATE
+  safe_env "$tmp/etc/x-ui/install-result.env" XUI_USERNAME XUI_PASSWORD XUI_PANEL_PORT XUI_WEB_BASE_PATH XUI_ACCESS_URL XUI_API_TOKEN XUI_DB_TYPE
+  [[ $(env_get "$tmp/etc/x-ui/install-result.env" XUI_PANEL_PORT) =~ ^[0-9]{1,5}$ ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (порт панели). Ничего не менял."
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    safe_env "$tmp/etc/kit/kit.env" HOST LINK_HOST PANEL_ON SUB_BASE SUB_PATH SUB_INTERNAL SINGLE MTPROTO_INNER
+  fi
+  python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; c.execute('SELECT count(*) FROM inbounds')" \
+    "$tmp/etc/x-ui/x-ui.db" 2>/dev/null || die "База панели в копии повреждена. Ничего не менял."
+  # Прежние имена сайта (льготный срок после kit net site) из копии не берём: у REALITY и XHTTP остаётся только нынешнее имя.
+  python3 - "$tmp/etc/x-ui/x-ui.db" <<'PY' || die "Не удалось подготовить базу из копии. Ничего не менял."
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for i, s in db.execute("SELECT id, stream_settings FROM inbounds").fetchall():
+    try:
+        st = json.loads(s)
+        names = st["realitySettings"]["serverNames"]
+    except Exception:
+        continue
+    if isinstance(names, list) and len(names) > 1:
+        st["realitySettings"]["serverNames"] = names[:1]
+        db.execute("UPDATE inbounds SET stream_settings = ? WHERE id = ?", (json.dumps(st, ensure_ascii=False, indent=2), i))
+db.commit(); db.close()
+PY
+
+  local BACKUP_HOST BACKUP_SSL BACKUP_DATE BACKUP_KIT_VERSION
+  BACKUP_HOST=$(env_get "$tmp/kit-backup.env" BACKUP_HOST)
+  BACKUP_SSL=$(env_get "$tmp/kit-backup.env" BACKUP_SSL)
+  BACKUP_DATE=$(env_get "$tmp/kit-backup.env" BACKUP_DATE)
+  BACKUP_KIT_VERSION=$(env_get "$tmp/kit-backup.env" BACKUP_KIT_VERSION)
+  [[ $BACKUP_HOST =~ ^[A-Za-z0-9.:-]+$ ]] || die "Это не резервная копия 3X-UI KIT или она повреждена (адрес сервера). Ничего не менял."
+  [[ $BACKUP_SSL =~ ^(ip|custom|none)$ ]] || die "В копии нет данных о сертификате."
+  [[ $BACKUP_SSL != custom || -f $tmp/root/cert/custom/fullchain.pem ]] \
+    || die "Это не резервная копия 3X-UI KIT или она повреждена (нет своего сертификата). Ничего не менял."
+  PANEL_SSL=$BACKUP_SSL
+  # Домен переезжает вместе с сервером (поменяйте A-запись), IP – нет.
+  if [[ $BACKUP_HOST =~ ^[0-9.]+$ ]]; then
+    HOST=${HOST:-$(public_ip)}
+    [[ -n $HOST ]] || die "Не удалось узнать внешний IP. Укажите его: --host 1.2.3.4"
+    [[ $HOST != "$BACKUP_HOST" ]] && old_ip=$BACKUP_HOST
+  else
+    HOST=$BACKUP_HOST
+  fi
+  # Свой домен (self-steal): берём из подключения REALITY в базе. Сертификат в копию не кладём,
+  # на новом сервере он выпускается заново, а для этого домен уже должен вести на новый IP.
+  DOMAIN=$(python3 - "$tmp/etc/x-ui/x-ui.db" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for (s,) in db.execute("SELECT stream_settings FROM inbounds WHERE remark = 'REALITY'"):
+    try:
+        r = json.loads(s)["realitySettings"]
+    except Exception:
+        continue
+    if r.get("target") == "127.0.0.1:10447" and r.get("serverNames"):
+        print(r["serverNames"][0])
+        break
+PY
+)
+  [[ $PANEL_SSL == ip || -n $DOMAIN ]] && port_busy 80 tcp && die "Для сертификата нужен свободный порт 80/tcp."
+  if [[ -n $DOMAIN ]]; then
+    [[ $DOMAIN =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || die "В копии странное имя домена – не восстанавливаю."
+    domain_points_here "$DOMAIN" || die "Сервер в копии маскируется под домен $DOMAIN. Сначала направьте его A-запись на этот сервер, потом запустите восстановление снова. Ничего не менял."
+  fi
+  # Конфиги nginx и kit-sub из архива не берём, а собираем заново: из копии – только
+  # проверенные значения (путь подписки, порты, режим).
+  SINGLE=no; SUB_PATH=""; SUB_INTERNAL=""; SUB_PORT=""
+  if [[ -f $tmp/etc/kit/kit.env ]]; then
+    SINGLE=$(env_get "$tmp/etc/kit/kit.env" SINGLE); SINGLE=${SINGLE:-no}
+    SUB_PATH=$(env_get "$tmp/etc/kit/kit.env" SUB_PATH)
+    LINK_HOST=$(env_get "$tmp/etc/kit/kit.env" LINK_HOST)
+    SUB_INTERNAL=$(env_get "$tmp/etc/kit/kit.env" SUB_INTERNAL)
+    # kit потом подключает этот файл от root: адрес в нём должен быть тем же, что в копии.
+    [[ $SINGLE =~ ^(yes|no)$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]+/$ && $SUB_INTERNAL =~ ^[0-9]{1,5}$ \
+       && $(env_get "$tmp/etc/kit/kit.env" HOST) == "$BACKUP_HOST" ]] \
+      || die "В копии странные настройки kit (kit.env) – не восстанавливаю."
+  fi
+  if [[ -f $tmp/etc/kit-sub/config.json ]]; then
+    SUB_PORT=$(jq -r '.port' "$tmp/etc/kit-sub/config.json" 2>/dev/null || true)
+    [[ $SUB_PORT =~ ^[0-9]{1,5}$ && -n $SUB_PATH ]] || die "В копии странные настройки подписки – не восстанавливаю."
+  fi
+  say "Копия от ${BACKUP_DATE:-?} (kit ${BACKUP_KIT_VERSION:-?}), сервер ${B}$HOST${N}"
+
+  # 3X-UI той же закреплённой версии, потом подменяем её базу на базу из копии:
+  # подключения, ключи REALITY, пользователи и их подписки остаются прежними.
+  install_xui "$(free_port)" "$(rand_str 18)" "$(rand_str 10)" "$(rand_str 20)"
+  systemctl stop x-ui
+  # Служебные файлы WAL от базы, созданной установщиком, к базе из копии не подходят: с ними она «битая».
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+  rm -f /etc/kit/sni-grace.json /etc/kit-sub/sni-grace.json
+  install -m 600 "$tmp/etc/x-ui/x-ui.db" /etc/x-ui/x-ui.db
+  install -m 600 "$tmp/etc/x-ui/install-result.env" "$XUI_ENV"
+  local c
+  for c in self custom; do
+    [[ -d $tmp/root/cert/$c ]] || continue
+    install -d -m 700 "/root/cert/$c"
+    install -m 644 "$tmp/root/cert/$c/fullchain.pem" "/root/cert/$c/fullchain.pem"
+    install -m 600 "$tmp/root/cert/$c/privkey.pem" "/root/cert/$c/privkey.pem"
+  done
+  install -d -m 700 /etc/kit
+  install -d -m 755 /etc/kit-sub  # kit-sub (без root) читает rules.yaml
+  [[ -f $tmp/etc/kit-sub/rules.yaml ]] && install -m 644 "$tmp/etc/kit-sub/rules.yaml" /etc/kit-sub/rules.yaml
+  [[ -f $tmp/etc/kit/kit.env ]] && install -m 600 "$tmp/etc/kit/kit.env" /etc/kit/kit.env
+  [[ -f $tmp/root/3x-ui.txt ]] && install -m 600 "$tmp/root/3x-ui.txt" "$RESULT"
+  if [[ -n $old_ip ]]; then
+    say "Меняю адрес сервера в подключениях: $old_ip → $HOST"
+    local files=()
+    for f in "$XUI_ENV" /etc/kit/kit.env "$RESULT"; do if [[ -f $f ]]; then files+=("$f"); fi; done
+    replace_host "$old_ip" "$HOST" "${files[@]}"
+    # Адрес в ссылках, взятый из копии, тоже был старым IP (со своим доменом он остаётся доменом).
+    [[ ${LINK_HOST:-} == "$old_ip" ]] && LINK_HOST=$HOST
+  fi
+  local cf
+  while IFS= read -r cf; do
+    [[ -s $cf ]] || restore_self_cert "$cf"
+  done < <(db_cert_files)
+  systemctl start x-ui
+  connect_panel
+  set_xray_core
+
+  # Сертификат: Let's Encrypt на новый IP выпустил установщик, свой и самоподписанный – из копии.
+  setup_tls_cert
+  TRUSTED=no
+  [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
+  if [[ -n $SUB_PORT ]]; then
+    install_kit_sub
+    [[ $SINGLE == yes ]] || OPEN+=("$SUB_PORT/tcp")
+  fi
+  # Заглушка – из копии (её показывают nginx и Hysteria2). Всё на 443: nginx строит маршруты по подключениям из базы.
+  install -d -m 755 /var/www/kit
+  [[ -f $tmp/var/www/kit/index.html ]] && install -m 644 "$tmp/var/www/kit/index.html" /var/www/kit/index.html
+  if [[ $SINGLE == yes ]]; then
+    [[ -n $DOMAIN ]] && { issue_domain_cert || die "Не удалось получить сертификат для $DOMAIN: порт 80 должен быть свободен, а A-запись домена указывать на этот сервер. Лог: /var/log/kit-domain-cert.log"; }
+    setup_nginx
+  fi
+
+  if [[ -f /etc/kit/kit.env ]]; then
+    install_kit_file
+    # Панель по домену: nginx собран заново, значит блок домена нужно вернуть (домен должен указывать на этот сервер).
+    if grep -aq '^PANEL_ON=domain' /etc/kit/kit.env; then
+      sed -i 's/^PANEL_ON=.*/PANEL_ON=ip/' /etc/kit/kit.env
+      /usr/local/bin/kit net panel domain >/dev/null 2>&1 || { /usr/local/bin/kit __xver 0 >/dev/null 2>&1 || true; warn "Панель по домену не включилась (домен должен указывать на этот сервер): kit net panel domain"; }
+    fi
+    # MTProto: ссылка в панели – на этот сервер и 443 (чужие адреса из копии убираем), секреты – под нынешний сайт.
+    /usr/local/bin/kit __mtproto restore >/dev/null 2>&1 || later "Ссылку MTProto в панели поправить не удалось: kit fix"
+    brand_xui_menu
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+    /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  fi
+
+  # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.
+  if [[ $UFW == yes ]]; then
+    local p
+    while read -r p; do OPEN+=("$p"); done < <(api GET inbounds/list | jq -r '.[] | select(.listen != "127.0.0.1")
+      | if (.protocol | test("^(hysteria|hysteria2|tuic|wireguard|amneziawg)$")) then "\(.port)/udp"
+        elif .protocol == "shadowsocks" then "\(.port)/tcp", "\(.port)/udp" else "\(.port)/tcp" end')
+    [[ $TRUSTED == yes && $SINGLE == no ]] && OPEN+=("$XUI_PANEL_PORT/tcp")
+    [[ $PANEL_SSL == ip || -n $DOMAIN ]] && OPEN+=("80/tcp")
+    setup_ufw
+  fi
+
+  local n_in n_cl
+  n_in=$(api GET inbounds/list | jq length)
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  local core_ok=yes
+  xray_alive || core_ok=no
+  kit_banner
+  echo
+  if [[ $core_ok == yes ]]; then
+    echo "${G}${B}Готово! Сервер восстановлен из копии: $n_in подключений, $n_cl клиентских записей.${N}"
+  else
+    echo "${R}${B}Сервер восстановлен из копии ($n_in подключений, $n_cl клиентских записей), но ядро Xray не запустилось: подключения не работают.${N}"
+    echo "Причина – в журнале ${B}/var/log/x-ui/3xui.log${N}, проверка: ${B}kit → Проверка сервера${N}"
+  fi
+  echo "Логин и пароль панели прежние. Адрес панели и подписки: файл ${B}$RESULT${N} (виден только root)."
+  local -a tp=()
+  if [[ -n $old_ip ]]; then
+    warn "IP сервера сменился: $old_ip → $HOST."
+    tp+=("Старые подписки указывают на старый IP, поэтому клиентам нужно один раз добавить подписку заново. Новую ссылку покажет kit → Пользователи → Показать ссылки.")
+    tp+=("Чтобы в следующий раз переезд прошёл без хлопот для клиентов, ставьте сервер на домен (--cert, --key, --host).")
+  else
+    tp+=("Клиентам ничего менять не нужно: ключи, ссылки и подписки те же.")
+  fi
+  [[ $PANEL_SSL == custom ]] && tp+=("Направьте A-запись домена $HOST на IP этого сервера, если ещё не сделали.")
+  tp+=("Управление сервером: введите команду ${B}kit${N}, откроется меню.")
+  tips "Что дальше" "${tp[@]}"
+  if ((${#WARNINGS[@]})); then tips "На что обратить внимание" "${WARNINGS[@]}"; fi
+  [[ $core_ok == yes ]] || exit 1
+  return 0
+}
+
+usage() {
+  cat <<EOF
+3X-UI со всеми протоколами одной командой
+
+  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+\1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
+  --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
+  --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
+                      сервер, порт 80 свободен; сертификат Let's Encrypt установщик получит сам.
+                      Без флагов установщик спросит, какую маскировку выбрать
+  --panel-ssl ip|none сертификат панели: ip – Let's Encrypt на IP (нужен порт 80),
+                      none – панель только через SSH-туннель (по умолчанию выбирается сам)
+  --cert файл --key файл  свой сертификат (например, для домена) вместо Let's Encrypt на IP;
+                      тогда --host – это домен из сертификата
+  --user admin        имя первого клиента
+  --host 1.2.3.4      адрес в ссылке, если IP определился неверно
+  --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
+  --no-ufw            не трогать файрвол
+  -y                  не задавать вопросов
+EOF
+}
+
+main "$@"
+ ;;
       SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
       SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
       SINGLE) re='^(yes|no)?$' ;;
