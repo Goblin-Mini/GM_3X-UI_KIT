@@ -1,0 +1,14 @@
+name: Validate shell scripts
+on:
+  push:
+    branches: [main, 'fix/**']
+  pull_request:
+jobs:
+  bash-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Bash syntax
+        run: |
+          bash -n scripts/3x-ui.sh
+          bash -n scripts/kit.sh
