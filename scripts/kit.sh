@@ -2619,7 +2619,8 @@ def servers(t):
 
 blocks = servers(text)
 web = next((b for b in blocks if "server_name _;" in text[b[0]:b[1]]), None)
-steal = next((b for b in blocks if "server_name _;" not in text[b[0]:b[1]] and re.search(r"server_name\s+\S+;", text[b[0]:b[1]])), None)
+panel = next((b for b in blocks if "# kit:panel-domain" in text[b[0]:b[1]]), None)
+steal = next((b for b in blocks if "server_name _;" not in text[b[0]:b[1]] and "# kit:panel-domain" not in text[b[0]:b[1]] and re.search(r"server_name\s+\S+;", text[b[0]:b[1]])), None)
 def location(t, path):
     m = re.search(r"^[ \t]*location\s+" + re.escape(path) + r"\s*\{", t, re.M)
     if not m:
@@ -2642,9 +2643,10 @@ if op == "addloc":
         new_wt = new_wt.replace(base, base + "\n" + copy, 1)
     sys.stdout.write(text[:web[0]] + new_wt + text[web[1]:])
     sys.exit(0)
-if steal is None:
+target = panel or steal
+if target is None:
     sys.exit(2)
-sb = text[steal[0]:steal[1]]
+sb = text[target[0]:target[1]]
 domain = re.search(r"server_name\s+(\S+);", sb).group(1)
 cert = re.search(r"ssl_certificate\s+(\S+);", sb).group(1)
 key = re.search(r"ssl_certificate_key\s+(\S+);", sb).group(1)
