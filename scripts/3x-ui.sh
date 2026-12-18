@@ -1693,6 +1693,10 @@ setup_nginx() {
     [[ $steal_domain =~ ^[A-Za-z0-9.-]+$ ]] || die "В подключении REALITY странное имя домена – не трогаю nginx."
     [[ -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] || die "Нет сертификата для $steal_domain ($DOMAIN_CERT_DIR) – не трогаю nginx."
   fi
+  if [[ -n $PANEL_DOMAIN ]]; then
+    [[ $PANEL_DOMAIN =~ ^[A-Za-z0-9.-]+$ ]] || die "Некорректный домен панели – не трогаю nginx."
+    [[ -s $PANEL_CERT_DIR/fullchain.pem && -s $PANEL_CERT_DIR/privkey.pem ]] || die "Нет отдельного сертификата для панели $PANEL_DOMAIN ($PANEL_CERT_DIR) – не трогаю nginx."
+  fi
   # Всё из базы панели попадает в конфиг nginx, поэтому чужая база (например, из копии)
   # не должна протащить туда лишние директивы: имена и пути проверяем строго.
   local n
