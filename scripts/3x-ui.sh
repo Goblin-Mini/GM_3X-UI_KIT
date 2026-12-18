@@ -1770,6 +1770,47 @@ $locs
     }
 }
 NGX
+  if [[ -n $PANEL_DOMAIN ]]; then
+    local panel_path=/${XUI_WEB_BASE_PATH#/}
+    panel_path=${panel_path%/}/
+    cat >>/etc/nginx/conf.d/kit.conf <<NGX
+
+# Отдельный HTTPS virtual host панели и подписки; REALITY-домен остаётся только маскировкой.
+# kit:panel-domain
+server {
+    listen 127.0.0.1:${INNER[web]} ssl${h2:+ $h2} proxy_protocol;
+    server_name $PANEL_DOMAIN;${h2on}
+    ssl_certificate $PANEL_CERT_DIR/fullchain.pem;
+    ssl_certificate_key $PANEL_CERT_DIR/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+    server_tokens off;
+    absolute_redirect off;
+    access_log off;
+$locs
+    location $SUB_PATH {
+        proxy_pass http://127.0.0.1:${INNER[sub]};
+        proxy_set_header Host \\$host;
+    }
+    location $panel_path {
+        proxy_pass https://127.0.0.1:$XUI_PANEL_PORT;
+        proxy_ssl_verify off;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \\$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \\$host;
+        proxy_set_header X-Real-IP \\$proxy_protocol_addr;
+        proxy_set_header X-Forwarded-For \\$proxy_protocol_addr;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+    location / {
+        root /var/www/kit;
+        index index.html;
+    }
+}
+NGX
+  fi
   if [[ -n $steal_domain ]]; then
     cat >>/etc/nginx/conf.d/kit.conf <<NGX
 
