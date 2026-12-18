@@ -272,18 +272,64 @@ ask_tty() { # приглашение; ответ – в REPLY; не 0, если 
   read -r -p "$1" REPLY </dev/tty || { REPLY=""; return 1; }
 }
 
-# Где открывать панель и подписку, если выбран свой домен.
+# Отдельный домен панели и подписки выбирается здесь же, в установщике.
+# По умолчанию оставляем прежний доступ по IP; можно использовать домен REALITY
+# или указать второй, независимый домен.
 panel_on_choice() {
-  [[ $PANEL_ON == domain ]] && return 0
+  [[ $PANEL_ON == domain && -n $PANEL_DOMAIN ]] && return 0
   echo
   echo "${B}Где открывать панель и подписку?${N}"
   echo "  ${B}1${N}  По IP        https://$HOST/…   как раньше ${G}[по умолчанию]${N}"
-  echo "  ${B}2${N}  По домену    https://$DOMAIN/…  сертификат домена, ссылка не зависит от IP"
-  echo "     ${D}Менять можно потом: kit → Протоколы, порты и маскировка → Панель и подписка: по IP или по домену${N}"
+  if [[ -n $DOMAIN ]]; then
+    echo "  ${B}2${N}  По домену REALITY  https://$DOMAIN/…"
+    echo "  ${B}3${N}  Другой домен      отдельный адрес панели и подписки"
+  else
+    echo "  ${B}2${N}  Свой домен        отдельный адрес панели и подписки"
+  fi
+  echo "     ${D}Для домена нужна A-запись на IP сервера и свободный порт 80.${N}"
+  echo "     ${D}Изменить выбор позже можно через меню kit.${N}"
   ask_tty "Выбор [1]: " || return 0
   REPLY=${REPLY//[[:space:]]/}
-  [[ ${REPLY%.} == 2 ]] && PANEL_ON=domain
+  case ${REPLY%.} in
+    2)
+      if [[ -n $DOMAIN ]]; then
+        PANEL_DOMAIN=$DOMAIN
+      else
+        ask_panel_domain || return 0
+      fi
+      PANEL_ON=domain
+      ;;
+    3)
+      [[ -n $DOMAIN ]] || return 0
+      ask_panel_domain || return 0
+      PANEL_ON=domain
+      ;;
+  esac
   return 0
+}
+
+ask_panel_domain() {
+  local d=""
+  while :; do
+    ask_tty "Домен панели и подписки, например panel.example.com: " || return 1
+    d=${REPLY,,}; d=${d//[[:space:]]/}; d=${d%.}
+    [[ -n $d ]] || { warn "Домен панели не может быть пустым."; continue; }
+    if [[ ! $d =~ $re_host ]]; then
+      warn "Нужно только имя домена, без https:// и без «/». Пример: panel.example.com"
+      continue
+    fi
+    if [[ $d == "$DOMAIN" ]]; then
+      PANEL_DOMAIN=$d
+      return 0
+    fi
+    if domain_points_here "$d"; then
+      PANEL_DOMAIN=$d
+      return 0
+    fi
+    echo "   Исправьте A-запись и попробуйте снова; q – оставить доступ по IP."
+    ask_tty "Enter – проверить ещё раз, q – пропустить: " || return 1
+    [[ ${REPLY,,} == q ]] && return 1
+  done
 }
 
 # Вопрос пользователю: все протоколы (стандарт) или только нужные. Меньше протоколов – меньше памяти и портов.
@@ -372,7 +418,7 @@ choose_masking() {
     [[ -n $d ]] || d=$prev
     [[ -n $d ]] || return 0
     if [[ ! $d =~ $re_host ]]; then warn "Это не похоже на домен (нужно только имя, без https://). Пример: vpn.example.com"; prev=""; continue; fi
-    if domain_points_here "$d"; then DOMAIN=$d; panel_on_choice; return 0; fi
+    if domain_points_here "$d"; then DOMAIN=$d; return 0; fi
     prev=$d
     ask_tty "Enter – проверить ещё раз (DNS обновляется не сразу), s – стандартный сайт, q – выйти: " || return 0
     REPLY=${REPLY//[[:space:]]/}
@@ -732,6 +778,11 @@ main() {
     fi
   elif ! sni_ok "$SNI"; then
     die "$SNI не отвечает по TLS 1.3 + HTTP/2 – REALITY с ним работать не будет. Выберите другой сайт."
+  fi
+  # После выбора маскировки отдельно спрашиваем адрес панели и подписки.
+  # Это работает и когда REALITY использует автоматически подобранный или чужой SNI.
+  if [[ -z $PANEL_DOMAIN && $PANEL_ON != domain && $yes == no && $PANEL_SSL == ip && $multi == no && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
+    panel_on_choice
   fi
   if [[ -n $PANEL_DOMAIN ]]; then
     domain_points_here "$PANEL_DOMAIN" || die "Исправьте A-запись домена панели и запустите скрипт снова."
