@@ -278,7 +278,7 @@ panel_on_choice() {
   echo
   echo "${B}Где открывать панель и подписку?${N}"
   echo "  ${B}1${N}  По IP        https://$HOST/…   как раньше ${G}[по умолчанию]${N}"
-  echo "  ${B}2${N}  По домену    https://$DOMAIN/…  сертификат домена, ссылка не зависит от IP"
+  echo "  ${B}2${N}  По домену    https://${PANEL_DOMAIN:-$DOMAIN}/…  сертификат домена, ссылка не зависит от IP"
   echo "     ${D}Менять можно потом: kit → Протоколы, порты и маскировка → Панель и подписка: по IP или по домену${N}"
   ask_tty "Выбор [1]: " || return 0
   REPLY=${REPLY//[[:space:]]/}
@@ -595,7 +595,6 @@ main() {
   [[ -z $SNI || $SNI =~ $re_host ]] || die "--sni: нужно имя сайта, например dl.google.com"
   [[ -z $DOMAIN || $DOMAIN =~ $re_host ]] || die "--domain: нужно имя домена маскировки, например vpn.example.com"
   [[ -z $PANEL_DOMAIN || $PANEL_DOMAIN =~ $re_host ]] || die "--panel-domain: нужно имя домена панели, например panel.example.com"
-  [[ -z $PANEL_DOMAIN || $PANEL_DOMAIN != "$DOMAIN" ]] || die "--panel-domain должен отличаться от --domain"
   [[ -z $DOMAIN || -z $SNI ]] || die "--sni и --domain вместе не нужны: выберите либо чужой сайт (--sni), либо свой домен (--domain)."
   [[ -z $DOMAIN || $multi == no ]] || die "Свой домен работает только в режиме «всё на 443» – уберите --multi-port."
   [[ $PANEL_ON == ip || $PANEL_ON == domain ]] || die "--panel-on: ip или domain"
@@ -2441,7 +2440,7 @@ usage() {
   --user admin        имя первого клиента
   --host 1.2.3.4      адрес в ссылке, если IP определился неверно
   --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
-  --panel-on ip|domain панель и подписка по IP (по умолчанию) или по своему домену (нужен --domain)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
   --no-ufw            не трогать файрвол
   -y                  не задавать вопросов
 EOF
@@ -2853,7 +2852,7 @@ usage() {
   --user admin        имя первого клиента
   --host 1.2.3.4      адрес в ссылке, если IP определился неверно
   --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
-  --panel-on ip|domain панель и подписка по IP (по умолчанию) или по своему домену (нужен --domain)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
   --no-ufw            не трогать файрвол
   -y                  не задавать вопросов
 EOF
@@ -3265,7 +3264,7 @@ usage() {
   --user admin        имя первого клиента
   --host 1.2.3.4      адрес в ссылке, если IP определился неверно
   --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
-  --panel-on ip|domain панель и подписка по IP (по умолчанию) или по своему домену (нужен --domain)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
   --no-ufw            не трогать файрвол
   -y                  не задавать вопросов
 EOF
@@ -3676,7 +3675,7 @@ usage() {
   --user admin        имя первого клиента
   --host 1.2.3.4      адрес в ссылке, если IP определился неверно
   --restore файл      поднять сервер из резервной копии kit backup (на чистом VPS)
-  --panel-on ip|domain панель и подписка по IP (по умолчанию) или по своему домену (нужен --domain)
+  --panel-on ip|domain панель и подписка по IP или домену (задаётся через --panel-domain)
   --no-ufw            не трогать файрвол
   -y                  не задавать вопросов
 EOF
