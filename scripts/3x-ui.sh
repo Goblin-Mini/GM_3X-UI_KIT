@@ -2040,7 +2040,10 @@ safe_env() { # файл имя...
       XUI_ACCESS_URL) re='^(https?://[A-Za-z0-9._:-]{1,253}/[A-Za-z0-9_/-]{0,130})?$' ;;
       XUI_API_TOKEN) re='^[A-Za-z0-9._+/=-]{0,200}$' ;;
       XUI_DB_TYPE) re='^(sqlite|postgres)?$' ;;
-      PANEL_ON) re='^(ip|domain)? re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
+      PANEL_ON) re='^(ip|domain)$' ;;
+      PANEL_DOMAIN) re='^[A-Za-z0-9.-]{0,253}$' ;;
+      PANEL_CERT_DIR) re='^/root/cert/[A-Za-z0-9._-]{1,64}$' ;;
+      SUB_BASE) re='^https?://[A-Za-z0-9.:-]{1,253}(/[A-Za-z0-9_-]{1,64}){0,4}/?$' ;;
       SUB_PATH) re='^/[A-Za-z0-9_-]{1,64}/$' ;;
       SINGLE) re='^(yes|no)?$' ;;
       MTPROTO_INNER) re='^[0-9]{0,5}$' ;;
