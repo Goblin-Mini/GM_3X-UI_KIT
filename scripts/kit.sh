@@ -2683,7 +2683,7 @@ if mode == "domain":
 else:
     new = f"""# kit:panel-domain
 server {{
-    listen 127.0.0.1:{port} ssl http2;
+    listen 127.0.0.1:{port} ssl http2 proxy_protocol;
     server_name {domain};
     ssl_certificate {cert};
     ssl_certificate_key {key};
