@@ -385,12 +385,11 @@ choose_masking() {
     if domain_points_here "$d"; then
       DOMAIN=$d
       while :; do
-        local pd="panel.$DOMAIN"
-        ask_tty "Поддомен панели [$pd]: " || { PANEL_DOMAIN=$pd; break; }
+        ask_tty "Укажите поддомен панели полностью (например sub.$DOMAIN): " || die "Не указан поддомен панели."
         PANEL_DOMAIN=${REPLY,,}; PANEL_DOMAIN=${PANEL_DOMAIN//[[:space:]]/}
-        [[ -n $PANEL_DOMAIN ]] || PANEL_DOMAIN=$pd
-        [[ $PANEL_DOMAIN != "$DOMAIN" && $PANEL_DOMAIN =~ $re_host ]] || { warn "Укажите отдельный корректный поддомен, например panel.$DOMAIN"; continue; }
+        [[ -n $PANEL_DOMAIN && $PANEL_DOMAIN != "$DOMAIN" && $PANEL_DOMAIN =~ $re_host ]] || { warn "Укажите отдельный корректный поддомен, например sub.$DOMAIN"; continue; }
         domain_points_here "$PANEL_DOMAIN" && break
+        warn "A-запись $PANEL_DOMAIN не указывает на этот сервер. Исправьте DNS и введите поддомен снова."
       done
       # Поддомен панели обслуживается основным web-upstream nginx; не добавляем пути панели в landing-блок REALITY.
       # Свой домен и отдельный поддомен панели выбраны пользователем:
@@ -763,9 +762,15 @@ KITWRAPPER
   elif [[ -z $SNI && $yes == no && $PANEL_SSL == ip && $multi == no && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
     choose_masking
   fi  # При выборе панели по домену отдельное SNI обязательно: основной DOMAIN занят REALITY.
-  # Для CLI --panel-on domain без явного поддомена используем panel.DOMAIN так же, как в диалоге.
-  if [[ -n $DOMAIN && $PANEL_ON == domain && -z $PANEL_DOMAIN ]]; then
-    PANEL_DOMAIN="panel.$DOMAIN"
+  # Если домен задан через CLI, но установка интерактивная, запрашиваем поддомен у пользователя.
+  if [[ -n $DOMAIN && $PANEL_ON == domain && -z $PANEL_DOMAIN && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
+    while :; do
+      ask_tty "Укажите поддомен панели полностью (например sub.$DOMAIN): " || die "Не указан поддомен панели."
+      PANEL_DOMAIN=${REPLY,,}; PANEL_DOMAIN=${PANEL_DOMAIN//[[:space:]]/}
+      [[ -n $PANEL_DOMAIN && $PANEL_DOMAIN != "$DOMAIN" && $PANEL_DOMAIN =~ $re_host ]] || { warn "Укажите отдельный корректный поддомен."; continue; }
+      domain_points_here "$PANEL_DOMAIN" && break
+      warn "A-запись $PANEL_DOMAIN не указывает на этот сервер. Исправьте DNS и введите поддомен снова."
+    done
   fi
   if [[ -n $PANEL_DOMAIN ]]; then
     [[ -n $DOMAIN && $PANEL_ON == domain ]] || die "Поддомен панели можно использовать только вместе с --domain и --panel-on domain."
