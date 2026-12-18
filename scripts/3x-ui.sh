@@ -1331,7 +1331,23 @@ add_inbound() {
   local remark=$1 port=$2 net=$3 protocol=$4 settings=$5 stream=$6 body listen=""
   [[ $net == inner ]] && listen=127.0.0.1
   if jq -e --arg r "$remark" 'any(.[]; .remark == $r)' <<<"$EXISTING" >/dev/null; then
-    CREATED+=("$remark"); open_port "$port" "$net"; return
+    # При повторной установке порт мог быть изменён через kit или панель.
+    # Открываем фактический порт и транспорт существующего inbound, а не шаблонный.
+    # Внутренние inbound за nginx не открываем наружу.
+    local existing_row existing_port existing_proto existing_listen existing_net
+    existing_row=$(jq -c --arg r "$remark" '[.[] | select(.remark == $r)][0]' <<<"$EXISTING")
+    existing_port=$(jq -r '.port // empty' <<<"$existing_row")
+    existing_proto=$(jq -r '.protocol // empty' <<<"$existing_row")
+    existing_listen=$(jq -r '.listen // ""' <<<"$existing_row")
+    [[ $existing_port =~ ^[0-9]{1,5}$ ]] || die "У существующего подключения $remark некорректный порт; firewall не изменён."
+    case $existing_proto in
+      hysteria|tuic|wireguard|amneziawg) existing_net=udp ;;
+      shadowsocks) existing_net=both ;;
+      *) existing_net=tcp ;;
+    esac
+    CREATED+=("$remark")
+    [[ $existing_listen == 127.0.0.1 ]] || open_port "$existing_port" "$existing_net"
+    return
   fi
   # Клиентов в подключение не кладём: пользователь добавляется потом сразу во все подключения.
   settings=$(jq -c 'if has("clients") then .clients = [] else . end' <<<"$settings")
