@@ -2681,8 +2681,8 @@ if mode == "domain":
     }}
 }}"""
 else:
-    new = f"""# kit:panel-domain
-server {{
+    new = f"""server {{
+    # kit:panel-domain
     listen 127.0.0.1:{port} ssl http2 proxy_protocol;
     server_name {domain};
     ssl_certificate {cert};
