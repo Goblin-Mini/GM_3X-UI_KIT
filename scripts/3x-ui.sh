@@ -870,8 +870,17 @@ main() {
   fi
   if [[ -n $DOMAIN ]]; then
     [[ $SINGLE == yes ]] || die "Свой домен работает только в режиме «всё на 443», а эта установка уже работает с отдельными портами."
-    issue_domain_cert || die "Без сертификата для $DOMAIN продолжать нельзя. Исправьте причину и запустите скрипт снова."
+    issue_domain_cert || die "Без сертификата для домена маскировки $DOMAIN продолжать нельзя."
     OPEN+=("80/tcp")
+  fi
+  if [[ -n $PANEL_DOMAIN && $PANEL_DOMAIN != "$DOMAIN" ]]; then
+    saved_domain=$DOMAIN; saved_cert_dir=$DOMAIN_CERT_DIR
+    DOMAIN=$PANEL_DOMAIN; DOMAIN_CERT_DIR=$PANEL_CERT_DIR
+    issue_domain_cert || die "Без сертификата для домена панели $PANEL_DOMAIN продолжать нельзя."
+    DOMAIN=$saved_domain; DOMAIN_CERT_DIR=$saved_cert_dir
+    OPEN+=("80/tcp")
+  elif [[ -n $PANEL_DOMAIN ]]; then
+    PANEL_CERT_DIR=$DOMAIN_CERT_DIR
   fi
   # Одна заглушка на сервер: её показывают nginx на 443 и Hysteria2 (masquerade), её же берёт kit net masq.
   install -d -m 755 /var/www/kit
