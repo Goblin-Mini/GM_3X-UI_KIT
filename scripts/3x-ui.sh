@@ -61,14 +61,14 @@ XUI_ENV=/etc/x-ui/install-result.env
 # Apple, iCloud, Microsoft и домены .ru сам Xray не советует – их тут нет.
 SNI_CANDIDATES=(dl.google.com www.amazon.com www.samsung.com www.yahoo.com)
 
-ALL_PROTOS=(reality reality2 hy2 xhttp ws trojan vmess ss tuic wg awg awg3 mtproto)
+ALL_PROTOS=(reality reality2 hy2 xhttp ws trojan vlessgrpc vmess ss tuic wg awg awg3 mtproto)
 # Стандартный набор; остальные протоколы (например, wg) отмечаются в «На выбор» или через --protocols.
-DEFAULT_PROTOS=(reality hy2 xhttp ws trojan vmess ss tuic awg awg3 mtproto)
-declare -A PORTS=([xhttp]=8443 [ws]=2053 [trojan]=2083 [vmess]=2087 [ss]=8388 [tuic]=8444 [wg]=51820 [awg]=51821 [awg3]=51822 [mtproto]=8445)
+DEFAULT_PROTOS=(reality hy2 xhttp ws trojan vlessgrpc vmess ss tuic awg awg3 mtproto)
+declare -A PORTS=([xhttp]=8443 [ws]=2053 [trojan]=2083 [vlessgrpc]=2090 [vmess]=2087 [ss]=8388 [tuic]=8444 [wg]=51820 [awg]=51821 [awg3]=51822 [mtproto]=8445)
 PROTOS=(); CREATED=(); OPEN=(); NB_ALL=()
 # Режим «всё TCP на 443»: nginx разводит по SNI и путям, подключения слушают только localhost.
 SINGLE=no
-declare -A INNER=([reality]=10443 [xhttp]=10444 [mtproto]=10445 [web]=10446 [selfweb]=10447 [ws]=10451 [vmess]=10452 [trojan]=10453 [sub]=10460)
+declare -A INNER=([reality]=10443 [xhttp]=10444 [mtproto]=10445 [web]=10446 [selfweb]=10447 [ws]=10451 [vmess]=10452 [trojan]=10453 [vlessgrpc]=10454 [sub]=10460)
 SNI2=""; SNI3=""
 # Свой домен (self-steal): REALITY маскируется под сайт на этом же сервере, а не под чужой.
 DOMAIN=""
@@ -292,7 +292,8 @@ choose_protocols() {
     "hy2|Hysteria2 (UDP)|быстрый на плохих каналах"
     "xhttp|XHTTP + REALITY|если обычный REALITY у вас не подключается"
     "ws|VLESS WebSocket|через CDN"
-    "trojan|Trojan|"
+    "trojan|Trojan gRPC|"
+    "vlessgrpc|VLESS gRPC|"
     "vmess|VMess|"
     "ss|Shadowsocks|"
     "tuic|TUIC (UDP)|"
@@ -1185,7 +1186,22 @@ add_inbound() {
   local remark=$1 port=$2 net=$3 protocol=$4 settings=$5 stream=$6 body listen=""
   [[ $net == inner ]] && listen=127.0.0.1
   if jq -e --arg r "$remark" 'any(.[]; .remark == $r)' <<<"$EXISTING" >/dev/null; then
-    CREATED+=("$remark"); open_port "$port" "$net"; return
+    # Повторная установка не должна открывать исходный порт из шаблона:
+    # пользователь мог сменить порт через kit или в панели. Берём фактические
+    # port/protocol/listen уже существующего inbound.
+    local existing_row existing_port existing_proto existing_listen existing_net
+    existing_row=$(jq -c --arg r "$remark" '[.[] | select(.remark == $r)][0]' <<<"$EXISTING")
+    existing_port=$(jq -r '.port' <<<"$existing_row")
+    existing_proto=$(jq -r '.protocol' <<<"$existing_row")
+    existing_listen=$(jq -r '.listen // ""' <<<"$existing_row")
+    case $existing_proto in
+      hysteria|tuic|wireguard|amneziawg) existing_net=udp ;;
+      shadowsocks) existing_net=both ;;
+      *) existing_net=tcp ;;
+    esac
+    CREATED+=("$remark")
+    [[ $existing_listen == 127.0.0.1 ]] || open_port "$existing_port" "$existing_net"
+    return
   fi
   # Клиентов в подключение не кладём: пользователь добавляется потом сразу во все подключения.
   settings=$(jq -c 'if has("clients") then .clients = [] else . end' <<<"$settings")
@@ -1300,6 +1316,21 @@ proto_trojan() {
     add_inbound "Trojan-gRPC" "${INNER[trojan]}" inner trojan "$settings" "$stream"
   else
     add_inbound "Trojan-gRPC" "${PORTS[trojan]}" tcp trojan "$settings" "$stream"
+  fi
+}
+
+# VLESS over gRPC + TLS. В режиме «всё на 443» TLS завершается на nginx,
+# который передаёт HTTP/2/gRPC во внутренний inbound по serviceName.
+proto_vlessgrpc() {
+  local settings stream
+  settings=$(jq -nc --arg id "$(uuid)" --argjson c "$(client_base vlessgrpc)" '{clients: [$c + {id: $id, flow: ""}], decryption: "none"}')
+  stream=$(jq -nc --argjson t "$(tls_json '["h2"]')" --arg sn "$(rand_str 12 | tr 'A-Z' 'a-z')" '{
+    network: "grpc", security: "tls", grpcSettings: {serviceName: $sn}, tlsSettings: $t}')
+  if [[ $SINGLE == yes ]]; then
+    stream=$(jq -c --argjson e "$(ext_proxy tls '["h2"]')" '{network, grpcSettings, security: "none", externalProxy: $e}' <<<"$stream")
+    add_inbound "VLESS-gRPC" "${INNER[vlessgrpc]}" inner vless "$settings" "$stream"
+  else
+    add_inbound "VLESS-gRPC" "${PORTS[vlessgrpc]}" tcp vless "$settings" "$stream"
   fi
 }
 
