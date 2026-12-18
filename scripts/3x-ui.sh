@@ -762,6 +762,15 @@ KITWRAPPER
     domain_points_here "$DOMAIN" || die "Исправьте A-запись домена и запустите скрипт снова (DNS обновляется от нескольких минут до нескольких часов)."
   elif [[ -z $SNI && $yes == no && $PANEL_SSL == ip && $multi == no && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
     choose_masking
+  fi  # При выборе панели по домену отдельное SNI обязательно: основной DOMAIN занят REALITY.
+  # Для CLI --panel-on domain без явного поддомена используем panel.DOMAIN так же, как в диалоге.
+  if [[ -n $DOMAIN && $PANEL_ON == domain && -z $PANEL_DOMAIN ]]; then
+    PANEL_DOMAIN="panel.$DOMAIN"
+  fi
+  if [[ -n $PANEL_DOMAIN ]]; then
+    [[ -n $DOMAIN && $PANEL_ON == domain ]] || die "Поддомен панели можно использовать только вместе с --domain и --panel-on domain."
+    [[ $PANEL_DOMAIN != "$DOMAIN" ]] || die "Домен панели не может совпадать с доменом REALITY."
+    domain_points_here "$PANEL_DOMAIN" || die "Исправьте A-запись $PANEL_DOMAIN: она должна указывать на этот сервер."
   fi
   if [[ -n $DOMAIN ]]; then
     choose_landing_page
@@ -1893,7 +1902,9 @@ install_landing_page() {
 
 setup_nginx() {
   local web_cert=$CERT web_key=$KEY
-  if [[ -n $PANEL_DOMAIN ]]; then
+  if [[ -n $DOMAIN ]]; then
+    [[ -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] \
+      || die "Нет сертификата домена $DOMAIN для Nginx ($DOMAIN_CERT_DIR)."
     web_cert=$DOMAIN_CERT_DIR/fullchain.pem
     web_key=$DOMAIN_CERT_DIR/privkey.pem
   fi
@@ -1985,6 +1996,8 @@ setup_nginx() {
     echo "    map_hash_bucket_size 512;"
     echo "    map \$ssl_preread_server_name \$kit_upstream {"
     [[ -n $reality_sni ]] && echo "        $reality_sni 127.0.0.1:${INNER[reality]};"
+    # Отдельный SNI панели всегда направляем в HTTP-upstream, а не в REALITY/XHTTP/MTProto.
+    [[ -n $PANEL_DOMAIN ]] && echo "        $PANEL_DOMAIN 127.0.0.1:${INNER[web]};"
     [[ -n $xhttp_sni && $xhttp_sni != "$reality_sni" ]] && echo "        $xhttp_sni 127.0.0.1:${INNER[xhttp]};"
     [[ -n $mt_sni ]] && echo "        $mt_sni 127.0.0.1:${INNER[mtproto]};"
     echo "        default 127.0.0.1:${INNER[web]};"
