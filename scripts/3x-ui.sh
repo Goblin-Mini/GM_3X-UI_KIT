@@ -71,10 +71,12 @@ SINGLE=no
 declare -A INNER=([reality]=10443 [xhttp]=10444 [mtproto]=10445 [web]=10446 [selfweb]=10447 [ws]=10451 [vmess]=10452 [trojan]=10453 [vlessgrpc]=10454 [sub]=10460)
 SNI2=""; SNI3=""
 # Свой домен (self-steal): REALITY маскируется под сайт на этом же сервере, а не под чужой.
-DOMAIN=""
-PANEL_ON=ip     # где открываются панель и подписка: ip или domain (domain – только со своим доменом)
-LINK_HOST=""   # адрес в ссылках: свой домен, если он выбран, иначе IP
+DOMAIN=""       # домен маскировки REALITY
+PANEL_DOMAIN="" # отдельный домен панели и подписки
+PANEL_ON=ip
+LINK_HOST=""
 DOMAIN_CERT_DIR=/root/cert/domain
+PANEL_CERT_DIR=/root/cert/panel-domain
 SELF_IP_CERT=no   # yes – сертификат на IP самоподписанный (Let's Encrypt отказал, пользователь согласился)
 
 if [[ -t 1 ]]; then
@@ -549,7 +551,7 @@ main() {
   local PORT=443 SNI="" PANEL_SSL=auto HOST="" UFW=yes NAME="admin" yes=no protos=all protos_given=no ucert="" ukey="" multi=no restore=""
   while [[ $# -gt 0 ]]; do
     case $1 in
-      --port | --sni | --panel-ssl | --host | --user | --protocols | --domain | --cert | --key | --restore | --panel-on)
+      --port | --sni | --panel-ssl | --host | --user | --protocols | --domain | --panel-domain | --cert | --key | --restore | --panel-on)
         [[ -n ${2-} ]] || die "У параметра $1 нет значения (см. --help)" ;;
     esac
     case $1 in
@@ -560,6 +562,7 @@ main() {
       --user) NAME=$2; shift 2 ;;
       --protocols) protos=$2; protos_given=yes; shift 2 ;;
       --domain) DOMAIN=$2; shift 2 ;;
+      --panel-domain) PANEL_DOMAIN=$2; shift 2 ;;
       --cert) ucert=$2; shift 2 ;;
       --multi-port) multi=yes; shift ;;
       --key) ukey=$2; shift 2 ;;
@@ -580,7 +583,7 @@ main() {
   fi
   # Регистр и точка в конце не важны: vpn.Example.com. – это тот же vpn.example.com.
   local k
-  for k in SNI DOMAIN HOST; do
+  for k in SNI DOMAIN PANEL_DOMAIN HOST; do
     [[ -z ${!k} ]] || { local v=${!k,,}; v=${v%.}; printf -v "$k" '%s' "$v"; }
   done
   PANEL_SSL=${PANEL_SSL,,}; protos=${protos,,}; protos=${protos// /}
@@ -590,7 +593,9 @@ main() {
     [[ $k =~ ^[A-Za-z0-9.-]*$ ]] || die "Имя «$k» с не латинскими буквами не подойдёт: запишите его в виде punycode (xn--…), например через idn или в личном кабинете регистратора."
   done
   [[ -z $SNI || $SNI =~ $re_host ]] || die "--sni: нужно имя сайта, например dl.google.com"
-  [[ -z $DOMAIN || $DOMAIN =~ $re_host ]] || die "--domain: нужно имя вашего домена, например vpn.example.com"
+  [[ -z $DOMAIN || $DOMAIN =~ $re_host ]] || die "--domain: нужно имя домена маскировки, например vpn.example.com"
+  [[ -z $PANEL_DOMAIN || $PANEL_DOMAIN =~ $re_host ]] || die "--panel-domain: нужно имя домена панели, например panel.example.com"
+  [[ -z $PANEL_DOMAIN || $PANEL_DOMAIN != "$DOMAIN" ]] || die "--panel-domain должен отличаться от --domain"
   [[ -z $DOMAIN || -z $SNI ]] || die "--sni и --domain вместе не нужны: выберите либо чужой сайт (--sni), либо свой домен (--domain)."
   [[ -z $DOMAIN || $multi == no ]] || die "Свой домен работает только в режиме «всё на 443» – уберите --multi-port."
   [[ $PANEL_ON == ip || $PANEL_ON == domain ]] || die "--panel-on: ip или domain"
@@ -729,8 +734,14 @@ main() {
   elif ! sni_ok "$SNI"; then
     die "$SNI не отвечает по TLS 1.3 + HTTP/2 – REALITY с ним работать не будет. Выберите другой сайт."
   fi
-  LINK_HOST=${DOMAIN:-$HOST}
-  [[ $PANEL_ON == ip || -n $DOMAIN ]] || { PANEL_ON=ip; later "--panel-on domain нужен со своим доменом: панель и подписка открываются по IP."; }
+  if [[ -n $PANEL_DOMAIN ]]; then
+    domain_points_here "$PANEL_DOMAIN" || die "Исправьте A-запись домена панели и запустите скрипт снова."
+    PANEL_ON=domain
+  elif [[ -n $DOMAIN && $PANEL_ON == domain ]]; then
+    PANEL_DOMAIN=$DOMAIN
+  fi
+  LINK_HOST=${PANEL_DOMAIN:-${DOMAIN:-$HOST}}
+  [[ $PANEL_ON == ip || -n $PANEL_DOMAIN ]] || { PANEL_ON=ip; later "--panel-on domain требует --panel-domain."; }
   # Режим «всё на 443»: XHTTP и MTProto различаются по имени сайта, берём и им соседей по подсети.
   if [[ $TRUSTED == yes && $multi == no && ( -z $SNI2 || -z $SNI3 ) ]]; then
     local -a nb2=()
@@ -1508,6 +1519,8 @@ install_kit_cli() {
   {
     printf 'HOST=%q\n' "$HOST"
     printf 'LINK_HOST=%q\n' "${LINK_HOST:-$HOST}"
+    printf 'PANEL_DOMAIN=%q\n' "$PANEL_DOMAIN"
+    printf 'PANEL_CERT_DIR=%q\n' "$PANEL_CERT_DIR"
     printf 'PANEL_ON=%q\n' "ip"
     printf 'SUB_BASE=%q\n' "${SUB_URL%$SUBID}"
     printf 'SUB_PATH=%q\n' "$SUB_PATH"
