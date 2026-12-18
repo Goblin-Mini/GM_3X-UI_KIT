@@ -2773,9 +2773,13 @@ net_panel() { # [domain|ip]
   local -a ex=()
   mapfile -t ex < <(jq -r '.extra_paths[]?' /etc/kit-sub/config.json 2>/dev/null || true)
   panel_conf_py render "$PANEL_CONF" "$want" "$SUB_PATH" "$panel_path" "${ex[@]}" >"$tmp" || { rm -f "$tmp" "$bak"; die "Не удалось собрать настройки nginx. Ничего не изменилось."; }
+  local dedicated=no
+  grep -q "# kit:panel-domain" "$PANEL_CONF" && dedicated=yes
   local -a rids=()
-  mapfile -t rids < <(sni_targets | awk -F'\t' '$2 == "self" {print $1}')
-  ((${#rids[@]})) || { rm -f "$tmp" "$bak"; die "Не нашёл REALITY со своим доменом."; }
+  if [[ $dedicated == no ]]; then
+    mapfile -t rids < <(sni_targets | awk -F'\t' '$2 == "self" {print $1}')
+    ((${#rids[@]})) || { rm -f "$tmp" "$bak"; die "Не нашёл REALITY со своим доменом."; }
+  fi
   panel_xver() { # 0|1 – у всех REALITY, чей сайт – блок домена (в том числе REALITY-2)
     local r
     for r in "${rids[@]}"; do
@@ -2783,15 +2787,15 @@ net_panel() { # [domain|ip]
     done
   }
   # Передача настоящего IP клиента сайту домена (PROXY protocol) нужна, чтобы панель видела, кто заходит.
-  local xv=0; [[ $want == domain ]] && xv=1
-  panel_revert() { cat "$bak" >"$PANEL_CONF"; panel_xver "$((1 - xv))" || true; nginx -t >/dev/null 2>&1 && systemctl reload nginx || true; }
+  local xv=0; [[ $dedicated == no && $want == domain ]] && xv=1
+  panel_revert() { cat "$bak" >"$PANEL_CONF"; [[ $dedicated == yes ]] || panel_xver "$((1 - xv))" || true; nginx -t >/dev/null 2>&1 && systemctl reload nginx || true; }
   if [[ $want == domain ]]; then
     cat "$tmp" >"$PANEL_CONF"
     nginx -t >/dev/null 2>&1 || { cat "$bak" >"$PANEL_CONF"; rm -f "$tmp" "$bak"; die "nginx не принял настройки. Ничего не изменилось."; }
-    panel_xver 1 || { cat "$bak" >"$PANEL_CONF"; rm -f "$tmp" "$bak"; die "Панель не приняла изменение. Ничего не изменилось."; }
+    [[ $dedicated == yes ]] || panel_xver 1 || { cat "$bak" >"$PANEL_CONF"; rm -f "$tmp" "$bak"; die "Панель не приняла изменение. Ничего не изменилось."; }
     systemctl reload nginx || { panel_revert; rm -f "$tmp" "$bak"; die "nginx не перезагрузился. Всё возвращено."; }
   else
-    panel_xver 0 || { rm -f "$tmp" "$bak"; die "Панель не приняла изменение. Ничего не изменилось."; }
+    [[ $dedicated == yes ]] || panel_xver 0 || { rm -f "$tmp" "$bak"; die "Панель не приняла изменение. Ничего не изменилось."; }
     cat "$tmp" >"$PANEL_CONF"
     if ! nginx -t >/dev/null 2>&1 || ! systemctl reload nginx; then panel_revert; rm -f "$tmp" "$bak"; die "nginx не принял настройки. Всё возвращено."; fi
   fi
