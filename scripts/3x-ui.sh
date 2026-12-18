@@ -36,8 +36,11 @@ wait_apt_idle() {
   return 0
 }
 
-XUI_VERSION="v3.9.0"
-# SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-09-30).
+# Последняя стабильная версия 3X-UI определяется перед установкой по GitHub Releases.
+# Если GitHub недоступен, установка останавливается: молча ставить старую версию нельзя.
+XUI_VERSION=""
+XUI_PINNED_VERSION="v3.9.0"
+# SHA256 официального install.sh для закреплённой версии (резерв для точного воспроизведения).
 XUI_INSTALL_SHA256="18616fe26c8f6c92db6daa2dcd7cd53c5143ee69ecfd26d8ea6dc9b2c78607a6"
 KIT_VERSION="1.2.1"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
@@ -1070,17 +1073,48 @@ main() {
   fi
 }
 
-# Официальный установщик 3X-UI закреплённой версии, сверенный по SHA256.
+# Определяем последний стабильный релиз 3X-UI. Сначала используем redirect
+# /releases/latest (не зависит от лимита GitHub API), затем – API как запасной путь.
+resolve_latest_xui_version() {
+  local url tag
+  url=$(curl -fsSLI --retry 3 --connect-timeout 10 --max-time 30 -o /dev/null \
+    -w '%{url_effective}' "https://github.com/$XUI_REPO/releases/latest" 2>/dev/null || true)
+  tag=\${url##*/tag/}
+  if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf '%s\n' "$tag"
+    return 0
+  fi
+  tag=$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/$XUI_REPO/releases/latest" 2>/dev/null \
+    | sed -nE 's/^[[:space:]]*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' | head -n1 || true)
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  printf '%s\n' "$tag"
+}
+
+# Официальный установщик 3X-UI. Для известной закреплённой версии проверяем
+# SHA256 самого install.sh; новые релизы проверяют SHA256 своего архива внутри
+# официального установщика (sidecar .sha256 от GitHub Releases).
 install_xui() { # порт путь логин пароль
-  local tmp
-  [[ ${PANEL_SSL:-} == ip ]] && ufw_open_80
+  local tmp latest
+  [[ \${PANEL_SSL:-} == ip ]] && ufw_open_80
+  latest=$(resolve_latest_xui_version) || die "Не удалось определить последнюю стабильную версию 3X-UI через GitHub. Проверьте доступ к GitHub и повторите запуск."
+  XUI_VERSION=$latest
+  say "GitHub: последняя стабильная версия 3X-UI – $XUI_VERSION"
   tmp=$(mktemp)
-  say "Ставлю 3X-UI $XUI_VERSION официальным установщиком (пара минут)"
-  curl -fsSL --retry 3 -o "$tmp" "https://raw.githubusercontent.com/$XUI_REPO/$XUI_VERSION/install.sh"
-  [[ $(sha256sum "$tmp" | awk '{print $1}') == "$XUI_INSTALL_SHA256" ]] \
-    || die "Установщик 3X-UI $XUI_VERSION не совпал с проверенным (SHA256) – не запускаю. Сообщите нам: github.com/itsnotkubrick/3X-UI_KIT/issues"
-  spin_start "Устанавливаю панель 3X-UI"
-  if ! XUI_NONINTERACTIVE=1 XUI_SSL_MODE="${PANEL_SSL/custom/none}" XUI_SERVER_IP="$HOST" \
+  say "Скачиваю официальный установщик 3X-UI $XUI_VERSION"
+  curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 -o "$tmp" \
+    "https://raw.githubusercontent.com/$XUI_REPO/$XUI_VERSION/install.sh" \
+    || die "Не удалось скачать официальный установщик 3X-UI $XUI_VERSION."
+  if [[ "$XUI_VERSION" == "$XUI_PINNED_VERSION" ]]; then
+    [[ $(sha256sum "$tmp" | awk '{print $1}') == "$XUI_INSTALL_SHA256" ]] \
+      || die "Установщик 3X-UI $XUI_VERSION не совпал с проверенным SHA256 – не запускаю."
+  else
+    grep -q 'verify_release_checksum' "$tmp" \
+      || die "В установщике 3X-UI $XUI_VERSION нет встроенной проверки SHA256 релизного архива – отказываюсь от установки."
+    say "Версия новее закреплённой $XUI_PINNED_VERSION; официальный установщик проверит SHA256 архива релиза."
+  fi
+  spin_start "Устанавливаю панель 3X-UI $XUI_VERSION"
+  if ! XUI_NONINTERACTIVE=1 XUI_SSL_MODE="\${PANEL_SSL/custom/none}" XUI_SERVER_IP="$HOST" \
       XUI_PANEL_PORT="$1" XUI_WEB_BASE_PATH="$2" \
       XUI_USERNAME="$3" XUI_PASSWORD="$4" \
       bash "$tmp" "$XUI_VERSION" </dev/null >/var/log/3x-ui-install.log 2>&1; then
