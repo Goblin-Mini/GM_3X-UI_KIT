@@ -1813,17 +1813,17 @@ server {
 $locs
     location $SUB_PATH {
         proxy_pass http://127.0.0.1:${INNER[sub]};
-        proxy_set_header Host \\$host;
+        proxy_set_header Host \$host;
     }
     location $panel_path {
         proxy_pass https://127.0.0.1:$XUI_PANEL_PORT;
         proxy_ssl_verify off;
         proxy_http_version 1.1;
-        proxy_set_header Upgrade \\$http_upgrade;
+        proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host \\$host;
-        proxy_set_header X-Real-IP \\$proxy_protocol_addr;
-        proxy_set_header X-Forwarded-For \\$proxy_protocol_addr;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$proxy_protocol_addr;
+        proxy_set_header X-Forwarded-For \$proxy_protocol_addr;
         proxy_set_header X-Forwarded-Proto https;
     }
     location / {
