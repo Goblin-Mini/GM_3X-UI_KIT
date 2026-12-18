@@ -2695,7 +2695,7 @@ server {{
         index index.html;
     }}
 }}"""
-sys.stdout.write(text[:steal[0]] + new + text[steal[1]:])
+sys.stdout.write(text[:target[0]] + new + text[target[1]:])
 PY
 }
 
