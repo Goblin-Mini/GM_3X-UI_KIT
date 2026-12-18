@@ -1798,8 +1798,8 @@ NGX
     cat >>/etc/nginx/conf.d/kit.conf <<NGX
 
 # Отдельный HTTPS virtual host панели и подписки; REALITY-домен остаётся только маскировкой.
-# kit:panel-domain
 server {
+    # kit:panel-domain
     listen 127.0.0.1:${INNER[web]} ssl${h2:+ $h2} proxy_protocol;
     server_name $PANEL_DOMAIN;${h2on}
     ssl_certificate $PANEL_CERT_DIR/fullchain.pem;
