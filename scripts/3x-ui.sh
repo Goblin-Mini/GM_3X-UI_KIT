@@ -385,12 +385,11 @@ choose_masking() {
     if domain_points_here "$d"; then
       DOMAIN=$d
       while :; do
-        local pd="panel.$DOMAIN"
-        ask_tty "Поддомен панели [$pd]: " || { PANEL_DOMAIN=$pd; break; }
+        ask_tty "Укажите поддомен панели полностью (например sub.$DOMAIN): " || die "Не указан поддомен панели."
         PANEL_DOMAIN=${REPLY,,}; PANEL_DOMAIN=${PANEL_DOMAIN//[[:space:]]/}
-        [[ -n $PANEL_DOMAIN ]] || PANEL_DOMAIN=$pd
-        [[ $PANEL_DOMAIN != "$DOMAIN" && $PANEL_DOMAIN =~ $re_host ]] || { warn "Укажите отдельный корректный поддомен, например panel.$DOMAIN"; continue; }
+        [[ -n $PANEL_DOMAIN && $PANEL_DOMAIN != "$DOMAIN" && $PANEL_DOMAIN =~ $re_host ]] || { warn "Укажите отдельный корректный поддомен, например sub.$DOMAIN"; continue; }
         domain_points_here "$PANEL_DOMAIN" && break
+        warn "A-запись $PANEL_DOMAIN не указывает на этот сервер. Исправьте DNS и введите поддомен снова."
       done
       # Поддомен панели обслуживается основным web-upstream nginx; не добавляем пути панели в landing-блок REALITY.
       # Свой домен и отдельный поддомен панели выбраны пользователем:
@@ -762,6 +761,21 @@ KITWRAPPER
     domain_points_here "$DOMAIN" || die "Исправьте A-запись домена и запустите скрипт снова (DNS обновляется от нескольких минут до нескольких часов)."
   elif [[ -z $SNI && $yes == no && $PANEL_SSL == ip && $multi == no && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
     choose_masking
+  fi  # При выборе панели по домену отдельное SNI обязательно: основной DOMAIN занят REALITY.
+  # Если домен задан через CLI, но установка интерактивная, запрашиваем поддомен у пользователя.
+  if [[ -n $DOMAIN && $PANEL_ON == domain && -z $PANEL_DOMAIN && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
+    while :; do
+      ask_tty "Укажите поддомен панели полностью (например sub.$DOMAIN): " || die "Не указан поддомен панели."
+      PANEL_DOMAIN=${REPLY,,}; PANEL_DOMAIN=${PANEL_DOMAIN//[[:space:]]/}
+      [[ -n $PANEL_DOMAIN && $PANEL_DOMAIN != "$DOMAIN" && $PANEL_DOMAIN =~ $re_host ]] || { warn "Укажите отдельный корректный поддомен."; continue; }
+      domain_points_here "$PANEL_DOMAIN" && break
+      warn "A-запись $PANEL_DOMAIN не указывает на этот сервер. Исправьте DNS и введите поддомен снова."
+    done
+  fi
+  if [[ -n $PANEL_DOMAIN ]]; then
+    [[ -n $DOMAIN && $PANEL_ON == domain ]] || die "Поддомен панели можно использовать только вместе с --domain и --panel-on domain."
+    [[ $PANEL_DOMAIN != "$DOMAIN" ]] || die "Домен панели не может совпадать с доменом REALITY."
+    domain_points_here "$PANEL_DOMAIN" || die "Исправьте A-запись $PANEL_DOMAIN: она должна указывать на этот сервер."
   fi
   if [[ -n $DOMAIN ]]; then
     choose_landing_page
@@ -825,6 +839,11 @@ KITWRAPPER
     [[ -z $SNI3 && -n $SNI2 ]] && { SNI3=$s; break; }
   done
   SNI2=${SNI2:-$SNI}; SNI3=${SNI3:-www.cloudflare.com}
+  if [[ -n $PANEL_DOMAIN ]]; then
+    for s in "$SNI" "$SNI2" "$SNI3"; do
+      [[ $PANEL_DOMAIN != "$s" ]] || die "Поддомен панели $PANEL_DOMAIN совпадает с SNI протокола. Укажите другой поддомен панели."
+    done
+  fi
 
   step "Пакеты"
   export DEBIAN_FRONTEND=noninteractive
@@ -1312,7 +1331,23 @@ add_inbound() {
   local remark=$1 port=$2 net=$3 protocol=$4 settings=$5 stream=$6 body listen=""
   [[ $net == inner ]] && listen=127.0.0.1
   if jq -e --arg r "$remark" 'any(.[]; .remark == $r)' <<<"$EXISTING" >/dev/null; then
-    CREATED+=("$remark"); open_port "$port" "$net"; return
+    # При повторной установке порт мог быть изменён через kit или панель.
+    # Открываем фактический порт и транспорт существующего inbound, а не шаблонный.
+    # Внутренние inbound за nginx не открываем наружу.
+    local existing_row existing_port existing_proto existing_listen existing_net
+    existing_row=$(jq -c --arg r "$remark" '[.[] | select(.remark == $r)][0]' <<<"$EXISTING")
+    existing_port=$(jq -r '.port // empty' <<<"$existing_row")
+    existing_proto=$(jq -r '.protocol // empty' <<<"$existing_row")
+    existing_listen=$(jq -r '.listen // ""' <<<"$existing_row")
+    [[ $existing_port =~ ^[0-9]{1,5}$ ]] || die "У существующего подключения $remark некорректный порт; firewall не изменён."
+    case $existing_proto in
+      hysteria|tuic|wireguard|amneziawg) existing_net=udp ;;
+      shadowsocks) existing_net=both ;;
+      *) existing_net=tcp ;;
+    esac
+    CREATED+=("$remark")
+    [[ $existing_listen == 127.0.0.1 ]] || open_port "$existing_port" "$existing_net"
+    return
   fi
   # Клиентов в подключение не кладём: пользователь добавляется потом сразу во все подключения.
   settings=$(jq -c 'if has("clients") then .clients = [] else . end' <<<"$settings")
@@ -1893,7 +1928,9 @@ install_landing_page() {
 
 setup_nginx() {
   local web_cert=$CERT web_key=$KEY
-  if [[ -n $PANEL_DOMAIN ]]; then
+  if [[ -n $PANEL_DOMAIN && $PANEL_ON == domain ]]; then
+    [[ -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] \
+      || die "Нет сертификата домена $DOMAIN для Nginx ($DOMAIN_CERT_DIR)."
     web_cert=$DOMAIN_CERT_DIR/fullchain.pem
     web_key=$DOMAIN_CERT_DIR/privkey.pem
   fi
@@ -1985,6 +2022,8 @@ setup_nginx() {
     echo "    map_hash_bucket_size 512;"
     echo "    map \$ssl_preread_server_name \$kit_upstream {"
     [[ -n $reality_sni ]] && echo "        $reality_sni 127.0.0.1:${INNER[reality]};"
+    # Отдельный SNI панели всегда направляем в HTTP-upstream, а не в REALITY/XHTTP/MTProto.
+    [[ -n $PANEL_DOMAIN ]] && echo "        $PANEL_DOMAIN 127.0.0.1:${INNER[web]};"
     [[ -n $xhttp_sni && $xhttp_sni != "$reality_sni" ]] && echo "        $xhttp_sni 127.0.0.1:${INNER[xhttp]};"
     [[ -n $mt_sni ]] && echo "        $mt_sni 127.0.0.1:${INNER[mtproto]};"
     echo "        default 127.0.0.1:${INNER[web]};"
