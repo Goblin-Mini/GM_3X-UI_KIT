@@ -2104,12 +2104,12 @@ NGX
 import re, sys
 path, port = sys.argv[1:]
 text = open(path, encoding="utf-8").read()
-blocks = re.findall(r"server\\s*\\{.*?^\\}", text, re.S | re.M)
-matches = [b for b in blocks if re.search(r"(?m)^\\s*listen\\s+127\\.0\\.0\\.1:" + re.escape(port) + r"\\s", b)]
+blocks = re.findall(r"server\s*\{.*?^\}", text, re.S | re.M)
+matches = [b for b in blocks if re.search(r"(?m)^\s*listen\s+127\.0\.0\.1:" + re.escape(port) + r"\s", b)]
 if len(matches) != 1:
     sys.exit("ожидался ровно один self-steal server на порту " + port)
 block = matches[0]
-if re.search(r"(?m)^\\s*listen\\b[^;]*\\bproxy_protocol\\b", block) or re.search(r"(?m)^\\s*real_ip_header\\s+proxy_protocol\\s*;", block):
+if re.search(r"(?m)^\s*listen\b[^;]*\bproxy_protocol\b", block) or re.search(r"(?m)^\s*real_ip_header\s+proxy_protocol\s*;", block):
     sys.exit("self-steal server не должен принимать PROXY protocol")
 PY
   fi
