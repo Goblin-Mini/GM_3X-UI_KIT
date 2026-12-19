@@ -2095,6 +2095,24 @@ server {
 }
 NGX
   fi
+
+  # REALITY fallback передаёт на self-steal обычный TLS ClientHello, а не PROXY protocol.
+  # Проверяем именно сгенерированный server-блок: nginx -t проверяет синтаксис,
+  # но не обнаруживает несовместимость PROXY protocol между REALITY и upstream.
+  if [[ -n $steal_domain ]]; then
+    python3 - /etc/nginx/conf.d/kit.conf "${INNER[selfweb]}" <<'PY' || die "Внутренний TLS-upstream REALITY fallback настроен с PROXY protocol. Конфиг не применён."
+import re, sys
+path, port = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+blocks = re.findall(r"server\\s*\\{.*?^\\}", text, re.S | re.M)
+matches = [b for b in blocks if re.search(r"(?m)^\\s*listen\\s+127\\.0\\.0\\.1:" + re.escape(port) + r"\\s", b)]
+if len(matches) != 1:
+    sys.exit("ожидался ровно один self-steal server на порту " + port)
+block = matches[0]
+if re.search(r"(?m)^\\s*listen\\b[^;]*\\bproxy_protocol\\b", block) or re.search(r"(?m)^\\s*real_ip_header\\s+proxy_protocol\\s*;", block):
+    sys.exit("self-steal server не должен принимать PROXY protocol")
+PY
+  fi
   grep -q 'kit-stream.conf' /etc/nginx/nginx.conf || echo 'include /etc/nginx/kit-stream.conf;' >>/etc/nginx/nginx.conf
   local ngx_log
   ngx_log=$(mktemp)
