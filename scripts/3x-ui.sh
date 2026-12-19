@@ -1158,6 +1158,20 @@ setup_tls_cert() {
     fi
     PIN=$(openssl x509 -in "$CERT" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
   fi
+
+  # TUIC подключается напрямую по UDP, минуя nginx. Если для выбранного домена
+  # выпущен отдельный Let's Encrypt сертификат, TUIC должен предъявлять именно его,
+  # независимо от того, каким сертификатом защищена сама панель 3X-UI.
+  TUIC_CERT=$CERT
+  TUIC_KEY=$KEY
+  if [[ -n $DOMAIN && -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] \
+    && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkhost "$DOMAIN" 2>/dev/null | grep -q 'does match' \
+    && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -issuer 2>/dev/null | grep -q "Let's Encrypt" \
+    && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkend 864000 >/dev/null 2>&1; then
+    TUIC_CERT=$DOMAIN_CERT_DIR/fullchain.pem
+    TUIC_KEY=$DOMAIN_CERT_DIR/privkey.pem
+    say "Для TUIC выбран сертификат домена $DOMAIN"
+  fi
 }
 
 tls_json() { # alpn(JSON-массив)
@@ -1334,7 +1348,7 @@ proto_hy2() {
 proto_tuic() {
   local settings id
   id=$(uuid)
-  settings=$(jq -nc --arg id "$id" --arg pw "$(rand_str 16)" --arg c "$CERT" --arg k "$KEY" --argjson cb "$(client_base tuic)" '{
+  settings=$(jq -nc --arg id "$id" --arg pw "$(rand_str 16)" --arg c "$TUIC_CERT" --arg k "$TUIC_KEY" --argjson cb "$(client_base tuic)" '{
     server: {certificate: $c, private_key: $k, congestion_control: "bbr", alpn: ["h3"], udp_relay_mode: "native",
       zero_rtt_handshake: false, log_level: "warn", sni: ""},
     clients: [$cb + {uuid: $id, id: $id, password: $pw}]}')
