@@ -2097,20 +2097,41 @@ NGX
   fi
 
   # REALITY fallback передаёт на self-steal обычный TLS ClientHello, а не PROXY protocol.
-  # Проверяем именно сгенерированный server-блок: nginx -t проверяет синтаксис,
-  # но не обнаруживает несовместимость PROXY protocol между REALITY и upstream.
+  # Нормализуем именно сгенерированный server-блок: это также исправляет конфиг,
+  # если директива случайно вернулась в шаблон. Панельный 10446 не затрагиваем.
   if [[ -n $steal_domain ]]; then
-    python3 - /etc/nginx/conf.d/kit.conf "${INNER[selfweb]}" <<'PY' || die "Внутренний TLS-upstream REALITY fallback настроен с PROXY protocol. Конфиг не применён."
+    python3 - /etc/nginx/conf.d/kit.conf "${INNER[selfweb]}" <<'PY' || die "Не удалось безопасно нормализовать TLS-upstream REALITY fallback. Конфиг не применён."
 import re, sys
+from pathlib import Path
+
 path, port = sys.argv[1:]
-text = open(path, encoding="utf-8").read()
-blocks = re.findall(r"server\s*\{.*?^\}", text, re.S | re.M)
-matches = [b for b in blocks if re.search(r"(?m)^\s*listen\s+127\.0\.0\.1:" + re.escape(port) + r"\s", b)]
+p = Path(path)
+text = p.read_text(encoding="utf-8")
+blocks = list(re.finditer(r"server\s*\{.*?^\}", text, re.S | re.M))
+matches = [
+    m for m in blocks
+    if re.search(r"(?m)^\s*listen\s+127\.0\.0\.1:" + re.escape(port) + r"\s", m.group())
+]
 if len(matches) != 1:
     sys.exit("ожидался ровно один self-steal server на порту " + port)
-block = matches[0]
-if re.search(r"(?m)^\s*listen\b[^;]*\bproxy_protocol\b", block) or re.search(r"(?m)^\s*real_ip_header\s+proxy_protocol\s*;", block):
-    sys.exit("self-steal server не должен принимать PROXY protocol")
+
+m = matches[0]
+block = m.group()
+block, listen_count = re.subn(
+    r"(?m)^(\s*listen\s+[^;]*?)\s+proxy_protocol(\s*;)",
+    r"\1\2",
+    block,
+)
+block = re.sub(r"(?m)^\s*(?:set_real_ip_from\s+[^;]+|real_ip_header\s+proxy_protocol)\s*;\s*\n?", "", block)
+
+if re.search(r"(?m)^\s*listen\b[^;]*\bproxy_protocol\b", block) or re.search(
+    r"(?m)^\s*real_ip_header\s+proxy_protocol\s*;", block
+):
+    sys.exit("self-steal server всё ещё содержит PROXY protocol")
+
+text = text[:m.start()] + block + text[m.end():]
+p.write_text(text, encoding="utf-8")
+print("self-steal upstream " + port + ": PROXY protocol отключён")
 PY
   fi
   grep -q 'kit-stream.conf' /etc/nginx/nginx.conf || echo 'include /etc/nginx/kit-stream.conf;' >>/etc/nginx/nginx.conf
