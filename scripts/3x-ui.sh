@@ -745,7 +745,7 @@ main() {
   elif ! sni_ok "$SNI"; then
     die "$SNI не отвечает по TLS 1.3 + HTTP/2 – REALITY с ним работать не будет. Выберите другой сайт."
   fi
-  LINK_HOST=${DOMAIN:-$HOST}
+  LINK_HOST=${PANEL_DOMAIN:-${DOMAIN:-$HOST}}
   [[ $PANEL_ON == ip || -n $DOMAIN ]] || { PANEL_ON=ip; later "--panel-on domain нужен со своим доменом: панель и подписка открываются по IP."; }
   # Режим «всё на 443»: XHTTP и MTProto различаются по имени сайта, берём и им соседей по подсети.
   if [[ $TRUSTED == yes && $multi == no && ( -z $SNI2 || -z $SNI3 ) ]]; then
@@ -945,7 +945,7 @@ main() {
   # --- итог ---
   local panel_url links
   local ph=$HOST
-  if [[ $PANEL_ON == domain ]]; then ph=$DOMAIN; SUB_URL=${SUB_URL/\/\/$HOST\//\/\/$DOMAIN\/}; fi
+  if [[ $PANEL_ON == domain ]]; then ph=${PANEL_DOMAIN:-$DOMAIN}; SUB_URL=${SUB_URL/\/\/$HOST\//\/\/$ph\/}; fi
   if [[ $SINGLE == yes ]]; then
     panel_url="https://$ph/${XUI_WEB_BASE_PATH#/}"
     panel_url="${panel_url%/}/"
