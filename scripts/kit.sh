@@ -526,7 +526,7 @@ cmd_del() {
 # серверы на 1.2 и ниже переходят вручную (команда в README, kit.sh берётся с тега по HTTPS).
 KIT_SIGNERS=(
   # SHA256:bNjI10eGVGjdFeDJnAHvUFi73rlrXVy6vKFf8lmNyxU (itsnotkubrick, 2026-10-14; прежний ключ SHA256:VDuGgJ8d… утерян, снят)
-  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEWDFGq2Wno/ADRS2E6UKsgFbUSLvaiPIfRBvSEGJr81 3X-UI KIT releases"
+  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKUvdRirrz2ubs/3qb3xpQdI1oIf1toTE5Ho0/TYGhhU 3X-UI KIT releases"
 )
 KIT_SIG_NS="3x-ui-kit-release"
 KIT_SIG_ID="releases@3x-ui-kit"
