@@ -72,6 +72,7 @@ declare -A INNER=([reality]=10443 [xhttp]=10444 [mtproto]=10445 [web]=10446 [sel
 SNI2=""; SNI3=""
 # Свой домен (self-steal): REALITY маскируется под сайт на этом же сервере, а не под чужой.
 DOMAIN=""
+PANEL_DOMAIN=""          # отдельный поддомен веб-панели
 PANEL_ON=ip     # где открываются панель и подписка: ip или domain (domain – только со своим доменом)
 LINK_HOST=""   # адрес в ссылках: свой домен, если он выбран, иначе IP
 DOMAIN_CERT_DIR=/root/cert/domain
@@ -369,7 +370,18 @@ choose_masking() {
     [[ -n $d ]] || d=$prev
     [[ -n $d ]] || return 0
     if [[ ! $d =~ $re_host ]]; then warn "Это не похоже на домен (нужно только имя, без https://). Пример: vpn.example.com"; prev=""; continue; fi
-    if domain_points_here "$d"; then DOMAIN=$d; panel_on_choice; return 0; fi
+    if domain_points_here "$d"; then
+      DOMAIN=$d
+      while :; do
+        ask_tty "Укажите поддомен панели полностью (например sub.$DOMAIN): " || die "Не указан поддомен панели."
+        PANEL_DOMAIN=${REPLY,,}; PANEL_DOMAIN=${PANEL_DOMAIN//[[:space:]]/}
+        [[ -n $PANEL_DOMAIN && $PANEL_DOMAIN != "$DOMAIN" && $PANEL_DOMAIN =~ $re_host ]] || { warn "Укажите отдельный корректный поддомен, например sub.$DOMAIN"; continue; }
+        domain_points_here "$PANEL_DOMAIN" && break
+        warn "A-запись $PANEL_DOMAIN не указывает на этот сервер. Исправьте DNS и введите поддомен снова."
+      done
+      PANEL_ON=domain
+      return 0
+    fi
     prev=$d
     ask_tty "Enter – проверить ещё раз (DNS обновляется не сразу), s – стандартный сайт, q – выйти: " || return 0
     REPLY=${REPLY//[[:space:]]/}
@@ -387,6 +399,7 @@ issue_domain_cert() {
   ufw_open_80
   if [[ -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] \
     && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkhost "$DOMAIN" 2>/dev/null | grep -q 'does match' \
+    && { [[ -z $PANEL_DOMAIN ]] || openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkhost "$PANEL_DOMAIN" 2>/dev/null | grep -q 'does match'; } \
     && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -issuer 2>/dev/null | grep -q "Let's Encrypt" \
     && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkend 864000 >/dev/null 2>&1; then
     say "Сертификат для ${B}$DOMAIN${N} уже есть"
@@ -401,7 +414,11 @@ issue_domain_cert() {
   spin_start "Жду ответа Let's Encrypt"
   for try in 1 2 3; do
     rc=0
-    "$acme" --issue -d "$DOMAIN" --standalone --httpport 80 --server letsencrypt --keylength ec-256 ${rc_force:-} >>"$log" 2>&1 || rc=$?
+    if [[ -n $PANEL_DOMAIN ]]; then
+      "$acme" --issue -d "$DOMAIN" -d "$PANEL_DOMAIN" --standalone --httpport 80 --server letsencrypt --keylength ec-256 ${rc_force:-} >>"$log" 2>&1 || rc=$?
+    else
+      "$acme" --issue -d "$DOMAIN" --standalone --httpport 80 --server letsencrypt --keylength ec-256 ${rc_force:-} >>"$log" 2>&1 || rc=$?
+    fi
     [[ $rc == 0 || $rc == 2 ]] && break
     local rc_force="--force"
     sleep 10
@@ -1166,6 +1183,7 @@ setup_tls_cert() {
   TUIC_KEY=$KEY
   if [[ -n $DOMAIN && -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] \
     && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkhost "$DOMAIN" 2>/dev/null | grep -q 'does match' \
+    && { [[ -z $PANEL_DOMAIN ]] || openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkhost "$PANEL_DOMAIN" 2>/dev/null | grep -q 'does match'; } \
     && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -issuer 2>/dev/null | grep -q "Let's Encrypt" \
     && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkend 864000 >/dev/null 2>&1; then
     TUIC_CERT=$DOMAIN_CERT_DIR/fullchain.pem
@@ -1614,6 +1632,13 @@ stub_site() {
 
 
 setup_nginx() {
+  local web_cert=$CERT web_key=$KEY
+  if [[ -n $PANEL_DOMAIN && $PANEL_ON == domain ]]; then
+    [[ -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] \
+      || die "Нет сертификата домена $DOMAIN для Nginx ($DOMAIN_CERT_DIR)."
+    web_cert=$DOMAIN_CERT_DIR/fullchain.pem
+    web_key=$DOMAIN_CERT_DIR/privkey.pem
+  fi
   say "Настраиваю nginx: всё TCP через порт 443"
   spin_start "Ставлю nginx"
   apt-get install -y -qq nginx libnginx-mod-stream >/dev/null
@@ -1702,6 +1727,7 @@ setup_nginx() {
     echo "    map_hash_bucket_size 512;"
     echo "    map \$ssl_preread_server_name \$kit_upstream {"
     [[ -n $reality_sni ]] && echo "        $reality_sni 127.0.0.1:${INNER[reality]};"
+    [[ -n $PANEL_DOMAIN ]] && echo "        $PANEL_DOMAIN 127.0.0.1:${INNER[web]};"
     [[ -n $xhttp_sni && $xhttp_sni != "$reality_sni" ]] && echo "        $xhttp_sni 127.0.0.1:${INNER[xhttp]};"
     [[ -n $mt_sni ]] && echo "        $mt_sni 127.0.0.1:${INNER[mtproto]};"
     echo "        default 127.0.0.1:${INNER[web]};"
@@ -1722,8 +1748,8 @@ setup_nginx() {
 server {
     listen 127.0.0.1:${INNER[web]} ssl${h2:+ $h2} proxy_protocol;
     server_name _;${h2on}
-    ssl_certificate $CERT;
-    ssl_certificate_key $KEY;
+    ssl_certificate $web_cert;
+    ssl_certificate_key $web_key;
     ssl_protocols TLSv1.2 TLSv1.3;
     set_real_ip_from 127.0.0.1;
     real_ip_header proxy_protocol;
